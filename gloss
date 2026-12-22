@@ -1,0 +1,174 @@
+import hashlib, os, re, sys
+
+REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+GLOSSARY_PATH = os.path.join(REPO_DIR, "GLOSSARY.md")
+COINS_PATH = os.path.join(REPO_DIR, "gloss.coins")
+GLYPH_ONE_RE = "[⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇]"
+GLYPH_PLUS_RE = "[⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇∙]"
+GLYPH_NUM_RE = "[⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇][0-9]+"
+GLYPH_CHARSET = "⌁ ⊙ ⊃ ⊂ ∿ ⁂ ⋯ ∅ ✓ ⌛ ⌇ ∙ 0-9"
+GLYPH_ALPHABET = "⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇"
+ENCODE_ALPHABET = "0123456789⌁⊙⊃⊂∿⁂"
+OPERATOR_WORDS = {"⊃": "read", "⊂": "list", "∅": "empty", "✓": "done", "⋯": "and so on"}
+NUMBER_WORDS = {"zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+     "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10"}
+
+def normalize(s):
+    return re.sub(r"\s+", " ", s.strip())
+
+def encode_to_glyphs(s):
+    return "".join(ENCODE_ALPHABET[b >> 4] + ENCODE_ALPHABET[b & 15] for b in s.encode("utf-8"))
+
+def decode_from_glyphs(s):
+    index = {c: i for i, c in enumerate(ENCODE_ALPHABET)}
+    return bytes(index[s[i]] << 4 | index[s[i + 1]] for i in range(0, len(s), 2)).decode("utf-8")
+
+def parse_glossary(glossary_path=GLOSSARY_PATH):
+    glyph_definitions, word_seeds = [], []
+    try:
+        glossary_file = open(glossary_path, encoding="utf-8")
+    except OSError:
+        return glyph_definitions, word_seeds
+    with glossary_file:
+        for line in glossary_file:
+            if "∴" not in line or "✦" not in line:
+                continue
+            head, _, tail = line.partition("·")
+            bold_match = re.search(r"\*\*(.+?)\*\*", head)
+            if not bold_match:
+                continue
+            glyph_name = normalize(bold_match.group(1))
+            if not glyph_name or re.search(r"[A-Za-z]", glyph_name):
+                continue
+            tail = tail.strip()
+            if tail.startswith("✦"):
+                encoded = tail[1:].strip()
+                if len(encoded) > 2 and encoded[0] == "⟨" and encoded[-1] == "⟩" \
+                        and re.fullmatch("[" + ENCODE_ALPHABET + "]+", encoded[1:-1]):
+                    words = [normalize(x) for x in decode_from_glyphs(encoded[1:-1]).split("·")]
+                else:
+                    words = [normalize(x.replace("✦", " ")) for x in ("✦" + tail).split("·")]
+            else:
+                words = [normalize(x.replace("✦", " ")) for x in ("✦" + tail).split("·")]
+            words = [x.lower() for x in words if x]
+            if not words:
+                continue
+            glyph_definitions.append((glyph_name, words))
+            word_seeds.append((tuple(re.findall(GLYPH_PLUS_RE, glyph_name)), words[0]))
+    return glyph_definitions, word_seeds
+
+def mint_coin_id(word, used):
+    counter = 0
+    while True:
+        digest = hashlib.sha256(f"{word}#{counter}".encode("utf-8")).digest()
+        coin = f"{GLYPH_ALPHABET[digest[0] % len(GLYPH_ALPHABET)]}{int.from_bytes(digest[1:3], 'big') % 1000:03d}"
+        if coin not in used:
+            return coin
+        counter += 1
+
+class CoinLedger:
+    def __init__(self, coins_path=COINS_PATH):
+        self.coins_path = coins_path
+        self.word_to_coin, self.coin_to_word, self.used_coins = {}, {}, set()
+        if coins_path and os.path.isfile(coins_path):
+            with open(coins_path, encoding="utf-8") as coins_file:
+                for line in coins_file:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    word, _, coin = line.partition("=")
+                    word, coin = word.strip().lower(), coin.strip()
+                    if word and coin and not re.search(r"[A-Za-z]", coin) and re.fullmatch(GLYPH_NUM_RE, coin):
+                        self.word_to_coin.setdefault(word, coin)
+                        self.coin_to_word.setdefault(coin, word)
+                        self.used_coins.add(coin)
+
+    def lookup_or_mint(self, word):
+        word = word.lower()
+        if word in self.word_to_coin:
+            return self.word_to_coin[word]
+        coin = mint_coin_id(word, self.used_coins)
+        self.word_to_coin[word] = coin
+        self.coin_to_word[coin] = word
+        self.used_coins.add(coin)
+        if self.coins_path:
+            try:
+                with open(self.coins_path, "a", encoding="utf-8") as coins_file:
+                    coins_file.write(f"{word} = {coin}\n")
+            except OSError:
+                self.coins_path = None
+        return coin
+
+def segment_text(text, glossary=None, coin_ledger=None):
+    coin_ledger = CoinLedger(None) if coin_ledger is None else coin_ledger
+    glossary = parse_glossary() if glossary is None else glossary
+    concept_map = {}
+    for glyph, words in glossary[0]:
+        for word in words:
+            word_key = tuple(re.findall(r"[a-z0-9]+", word))
+            if word_key:
+                concept_map.setdefault(word_key, glyph)
+    for word, digit in NUMBER_WORDS.items():
+        concept_map.setdefault((word,), digit)
+    max_span = max((len(k) for k in concept_map), default=0)
+    tokens = re.findall(r"[a-z]+|[0-9]+", text.lower())
+    out_tokens, matched_words, pos = [], [], 0
+    while pos < len(tokens):
+        replacement, advance = None, 1
+        for span_len in range(min(max_span, len(tokens) - pos), 0, -1):
+            span = tuple(tokens[pos:pos + span_len])
+            if span in concept_map:
+                replacement, advance = concept_map[span], span_len
+                break
+        if replacement is None and tokens[pos].endswith("s") and (tokens[pos][:-1],) in concept_map:
+            replacement = concept_map[(tokens[pos][:-1],)]
+        if replacement is None:
+            out_tokens.append(coin_ledger.lookup_or_mint(tokens[pos]))
+            matched_words.append(tokens[pos])
+        else:
+            out_tokens.append(replacement)
+        pos += advance
+    output = " ∙ ".join(out_tokens)
+    if output and not re.fullmatch(r"(?:" + GLYPH_ONE_RE + r"|[0-9]|∙| )+", output):
+        raise RuntimeError("✗")
+    return output, matched_words
+
+def decode_text(text, glossary=None, coin_ledger=None):
+    glossary = parse_glossary() if glossary is None else glossary
+    multi_map, word_map = {}, {}
+    for glyph, word in glossary[1]:
+        if len(glyph) > 1:
+            multi_map.setdefault(glyph, word)
+        else:
+            word_map.setdefault(glyph[0], word)
+    for glyph, word in OPERATOR_WORDS.items():
+        word_map.setdefault(glyph, word)
+    max_span = max((len(k) for k in multi_map), default=0)
+    tokens = re.findall(GLYPH_NUM_RE + "|" + GLYPH_ONE_RE + r"|[0-9]+|∙|\S", text)
+    out_tokens, pos, end = [], 0, len(tokens)
+    while pos < end:
+        token = tokens[pos]
+        if token == "∙":
+            pos += 1
+            continue
+        if re.fullmatch(GLYPH_NUM_RE, token):
+            word = coin_ledger.coin_to_word.get(token) if coin_ledger is not None else None
+            out_tokens.append(word if word else "[" + token + "]")
+            pos += 1
+            continue
+        if token.isdigit():
+            out_tokens.append(token)
+            pos += 1
+            continue
+        matched = False
+        for span_len in range(min(max_span, end - pos), 1, -1):
+            span = tuple(tokens[pos:pos + span_len])
+            if span in multi_map:
+                out_tokens.append(multi_map[span])
+                pos += span_len
+                matched = True
+                break
+        if not matched:
+            out_tokens.append(word_map.get(token, "[" + token + "]"))
+            pos += 1
+    return " · ".join(out_tokens)

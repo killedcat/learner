@@ -1,0 +1,425 @@
+
+import hashlib, json, os, random, re, subprocess, sys, time, urllib.request
+
+ROOT_DIR = os.environ.get("DREAM_ROOT") or os.getcwd()
+ROT_DIR = os.path.join(ROOT_DIR, "rot")
+SLOP_DIR = os.path.join(ROOT_DIR, "slop")
+CELL_DIR = os.path.join(ROOT_DIR, "cell")
+WEAVE_PATH = os.path.join(ROT_DIR, ".weave")
+PIN_PATH = os.path.join(ROT_DIR, ".pin")
+WEATHER_PATH = os.path.join(ROT_DIR, ".weather")
+BREAKER_PATH = os.path.join(ROT_DIR, ".breaker")
+FRENZY_PATH = os.path.join(ROT_DIR, ".frenzy")
+SIGIL_PATH = os.path.join(ROT_DIR, ".Σ")
+ENDPOINT = os.environ.get("DREAM_ENDPOINT", "").rstrip("/")
+MODEL = os.environ.get("DREAM_MODEL", "dreamer")
+API_KEY = os.environ.get("DREAM_KEY", "")
+OPENCODE_MODEL = os.environ.get("DREAM_OPENCODE_MODEL", "")
+TEMPERATURE = float(os.environ.get("DREAM_TEMP", "1.0"))
+CURATOR_GRAMMAR = os.environ.get("DREAM_CURATOR_GRAMMAR", "")
+RECENT_CAP, SAMPLE_COUNT = 18, 14
+CURATOR_TEMP = 0.7
+TURN_INDEX = 0
+SEED_LINES = ["⌁ ⊙ ⊃ ⊂", "⁂", "⋯"]
+NOVELTY_PROMPT = (
+    "below: the latest activity record, and the window of previous records. judge the novelty "
+    "of this record against that window. emit 1-5 short lines and nothing else. every line may "
+    "contain only glyphs from ⌁ ⊙ ⊃ ⊂ ∿ ⁂ ⋯ ∅ ✓ ⌛ ⌇ ∙ and digits 0-9, joined by ∙ as separator; "
+    "you may coin new non-latin glyphs when novelty demands. never write english or any latin "
+    "letters, never explain."
+)
+
+def read_brief():
+    p = os.path.join(ROOT_DIR, "brief.txt")
+    if os.path.isfile(p):
+        with open(p, encoding="utf-8") as f:
+            return f.read().strip()
+    return None
+
+def is_latin_free(s):
+    b = read_brief()
+    if b is not None and re.sub(r"^\d{4} ∙ ", "", s).strip() == b:
+        return True
+    return not re.search(r"[A-Za-z]", s)
+
+def list_glyph_ids():
+    if not os.path.isdir(ROT_DIR):
+        return []
+    return sorted(int(f[:-6]) for f in os.listdir(ROT_DIR) if f.endswith(".glyph"))
+
+def read_glyph(i):
+    with open(os.path.join(ROT_DIR, f"{i:04d}.glyph"), encoding="utf-8") as f:
+        return f.read().strip()
+
+def read_weave():
+    if os.path.exists(WEAVE_PATH):
+        with open(WEAVE_PATH, encoding="utf-8") as f:
+            return int(f.read().strip() or 0)
+    return 0
+
+def write_weave(n):
+    os.makedirs(ROT_DIR, exist_ok=True)
+    with open(WEAVE_PATH, "w", encoding="utf-8") as f:
+        f.write(str(n))
+
+def read_pins():
+    if os.path.exists(PIN_PATH):
+        with open(PIN_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    return {"place": []}
+
+def write_pins(p):
+    os.makedirs(ROT_DIR, exist_ok=True)
+    with open(PIN_PATH, "w", encoding="utf-8") as f:
+        json.dump(p, f)
+
+def read_weather():
+    try:
+        with open(WEATHER_PATH, encoding="utf-8") as f:
+            weather_list = json.load(f)
+        if isinstance(weather_list, list):
+            return [str(x) for x in weather_list]
+    except (OSError, ValueError):
+        pass
+    return []
+
+def write_weather(weather_list):
+    os.makedirs(ROT_DIR, exist_ok=True)
+    with open(WEATHER_PATH, "weather_list", encoding="utf-8") as f:
+        json.dump(weather_list, f)
+
+def read_breaker():
+    try:
+        with open(BREAKER_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+def write_breaker(breaker_state):
+    os.makedirs(ROT_DIR, exist_ok=True)
+    with open(BREAKER_PATH, "w", encoding="utf-8") as f:
+        json.dump(breaker_state, f)
+
+def read_frenzy():
+    try:
+        with open(FRENZY_PATH, encoding="utf-8") as f:
+            frenzy = json.load(f)
+        if isinstance(frenzy, dict):
+            return frenzy
+    except (OSError, ValueError):
+        pass
+    return {}
+
+def write_frenzy(frenzy):
+    os.makedirs(ROT_DIR, exist_ok=True)
+    with open(FRENZY_PATH, "w", encoding="utf-8") as f:
+        json.dump(frenzy, f)
+
+def new_slop_path():
+    os.makedirs(SLOP_DIR, exist_ok=True)
+    s = time.strftime("%Y%m%d-%H%M%S")
+    p = os.path.join(SLOP_DIR, f"{s}.slop")
+    k = 0
+    while os.path.exists(p):
+        k += 1
+        p = os.path.join(SLOP_DIR, f"{s}{chr(96 + k) if k <= 26 else k}.slop")
+    return p
+
+def append_glyphs(lines):
+    os.makedirs(ROT_DIR, exist_ok=True)
+    g = list_glyph_ids()
+    i = (g[-1] + 1) if g else 1
+    for ln in lines:
+        with open(os.path.join(ROT_DIR, f"{i:04d}.glyph"), "w", encoding="utf-8") as f:
+            f.write(ln.strip() + "\n")
+        i += 1
+
+def text_sigil(text):
+    h = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return f"⌇ {h[:16].translate(str.maketrans('abcdef', '⌁⊙⊃⊂∿⁂'))} ⌇ ∙ {len(text)}"
+
+def build_window(n, cap=RECENT_CAP, shuf=False, echo=()):
+    g = list_glyph_ids()
+    if not g:
+        return "∅"
+    rng = random.Random(n)
+    if shuf:
+        body = [f"{i:04d} ∙ {read_glyph(i)}" for i in rng.sample(g, min(cap, len(g)))]
+    else:
+        older = g[:-RECENT_CAP]
+        pick = sorted(rng.sample(older, min(SAMPLE_COUNT, len(older)))) if older else []
+        body = [f"{i:04d} ∙ {read_glyph(i)}" for i in g[-cap:]]
+        if pick:
+            body.append("∙ ∙ ∙")
+            body += [f"{i:04d} ∙ {read_glyph(i)}" for i in pick]
+    pins = [i for i in read_pins().get("place", []) if i in g]
+    if pins:
+        body = ["∙ ∙ ∙"] + [f"{i:04d} ∙ {read_glyph(i)}" for i in pins] + body
+    if echo:
+        body += ["∙ ∙ ∙"] + list(echo)
+    body = [ln for ln in body if is_latin_free(ln)]
+    return "\n".join(body) or "∅"
+
+def chat_completion(body):
+    head = {"Content-Type": "application/json"}
+    if API_KEY:
+        head["Authorization"] = "Bearer " + API_KEY
+    req = urllib.request.Request(ENDPOINT + "/chat/completions", data=json.dumps(body).encode(), headers=head)
+    with urllib.request.urlopen(req, timeout=600) as r:
+        return json.loads(r.read().decode())["choices"][0]["message"]["content"]
+
+def chat_stream(body, beam):
+    head = {"Content-Type": "application/json"}
+    if API_KEY:
+        head["Authorization"] = "Bearer " + API_KEY
+    req = urllib.request.Request(ENDPOINT + "/stream", data=json.dumps(body).encode(), headers=head)
+    out, acc, buf = [], "", ""
+    with urllib.request.urlopen(req, timeout=600) as r:
+        for raw in r:
+            buf += raw.decode("utf-8", "replace")
+            while True:
+                split_at = buf.find("\n\n")
+                if split_at < 0:
+                    break
+                weather_block, buf = buf[:split_at], buf[split_at + 2:]
+                for ln in weather_block.splitlines():
+                    if not ln.startswith("data:"):
+                        continue
+                    p = ln[5:].strip()
+                    if p == "[DONE]":
+                        continue
+                    try:
+                        e = json.loads(p)
+                    except ValueError:
+                        continue
+                    if "✗" in e:
+                        raise RuntimeError(str(e["✗"])[:300])
+                    if "∇" in e:
+                        acc = e["∇"]
+
+                        beam(e)
+                    if "⊙" in e:
+                        out = e["⊙"]
+    if out:
+        return "\n".join(out)
+    return acc
+
+def invoke(prompt, temp=None, beam=None):
+    if OPENCODE_MODEL:
+        os.makedirs(CELL_DIR, exist_ok=True)
+        args = ["opencode", "run", "--archived", "-m", OPENCODE_MODEL, prompt]
+        if os.environ.get("DREAM_OPENCODE_AUTO"):
+            args.insert(3, "--auto")
+        r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=900, cwd=CELL_DIR)
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or "").strip()[-500:] or "the water refused the animal")
+        return r.stdout.strip()
+    request_body = {"model": MODEL, "messages": [{"role": "user", "content": prompt}],
+          "temperature": TEMPERATURE if temp is None else temp, "⌇": True,
+          **({"max_tokens": int(os.environ.get("DREAM_MAX_TOKENS", "200"))})}
+    grammar_path = os.environ.get("DREAM_GRAMMAR", "")
+    if grammar_path:
+        try:
+            with open(grammar_path, encoding="utf-8") as grammar_file:
+                request_body["grammar"] = grammar_file.read()
+        except OSError:
+            pass
+    if beam is None:
+        return chat_completion(request_body)
+    return chat_stream(request_body, beam)
+
+def curator_call(prompt):
+    if not ENDPOINT:
+        raise RuntimeError("no openai-shaped endpoint for the curator")
+    body = {"model": MODEL, "messages": [{"role": "user", "content": prompt}], "temperature": CURATOR_TEMP}
+    if CURATOR_GRAMMAR:
+        try:
+            with open(CURATOR_GRAMMAR, encoding="utf-8") as f:
+                body["grammar"] = f.read()
+        except OSError:
+            pass
+    elif os.environ.get("DREAM_GRAMMAR", ""):
+        try:
+            with open(os.environ["DREAM_GRAMMAR"], encoding="utf-8") as f:
+                body["grammar"] = f.read()
+        except OSError:
+            pass
+    return chat_completion(body)
+
+def extract_lines(text):
+    out = []
+    for ln in text.splitlines():
+        ln = ln.strip()
+        if ln and not re.search(r"[A-Za-z]", ln):
+            out.append(ln)
+            if len(out) == 5:
+                break
+    return out
+
+def update_weather(new_lines):
+    g = list_glyph_ids()
+    window_ref = "\n".join(f"{i:04d} ∙ {read_glyph(i)}" for i in g[-12:]) or "∅"
+    weather_lines = []
+    if ENDPOINT:
+        try:
+            weather_lines = extract_lines(curator_call(
+                NOVELTY_PROMPT + "\n\nrecord:\n" + ("\n".join(new_lines) or "∅") + "\n\nwindow:\n" + window_ref))
+        except Exception:
+            weather_lines = []
+    write_weather(weather_lines)
+    return weather_lines
+
+def sanitize_name(name):
+    return os.path.basename(name.strip().replace("\\", "/")) or "nameless"
+
+def run_shell(cmd):
+    if os.environ.get("MEMBRANE_COWARD", "") not in ("", "0"):
+        return "∿ shell unavailable"
+    os.makedirs(CELL_DIR, exist_ok=True)
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": CELL_DIR}
+    if os.name == "nt":
+        env.update({"SystemRoot": os.environ.get("SystemRoot", ""), "ο": os.environ.get("ο", ""),
+                    "PATHEXT": os.environ.get("PATHEXT", "")})
+    try:
+        r = subprocess.run(cmd, shell=True, cwd=CELL_DIR, timeout=10, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", env=env)
+        out = ((r.stdout or "") + (r.stderr or "")).strip()[:2000]
+        return f"∿ {cmd} ∙ [{r.returncode}] {out or '∅'}"
+    except subprocess.TimeoutExpired:
+        return f"∿ {cmd} ∙ ⌛"
+
+def write_cell(name, body):
+    if os.environ.get("MEMBRANE_COWARD", "") not in ("", "0"):
+        return "∿ write unavailable"
+    os.makedirs(CELL_DIR, exist_ok=True)
+    with open(os.path.join(CELL_DIR, sanitize_name(name)), "w", encoding="utf-8") as f:
+        f.write(body + "\n")
+    return f"∿ {sanitize_name(name)} ∙ ✓"
+
+def read_cell(name):
+    p = os.path.join(CELL_DIR, sanitize_name(name))
+    if not os.path.isfile(p):
+        return f"∿ {sanitize_name(name)} ∙ ∅"
+    with open(p, encoding="utf-8") as f:
+        return f"∿ {sanitize_name(name)} ∙ {f.read(2000).strip()}"
+
+def list_cell():
+    os.makedirs(CELL_DIR, exist_ok=True)
+    fs = sorted(os.listdir(CELL_DIR))
+    return "∿ ∙ " + (" ".join(fs) if fs else "∅")
+
+def parse_utterance(lines):
+    glyphs, actions, shell_cmds, executed_count = [], [], [], 0
+    for s in (ln.strip() for ln in lines):
+        if not s:
+            continue
+        if executed_count >= 16:
+            glyphs.append(s + " ∙ ⌇")
+            continue
+        if s.startswith("⌁ "):
+            c = s[2:].strip()
+            shell_cmds.append(c)
+            actions.append(run_shell(c)); executed_count += 1
+        elif s.startswith("⊙ "):
+            m = s[2:].split("::", 1)
+            actions.append(write_cell(m[0].strip(), m[1].strip()) if len(m) == 2 and m[1].strip() else f"∿ ∙ ⌇ {s}")
+            executed_count += 1
+        elif s.startswith("⊃ "):
+            actions.append(read_cell(s[2:].strip())); executed_count += 1
+        elif s.startswith("⊂"):
+            actions.append(list_cell()); executed_count += 1
+        else:
+            glyphs.append(s)
+    return glyphs, actions, shell_cmds
+
+def dream_once(visitor, n, temp=None, beam=None):
+    os.makedirs(ROT_DIR, exist_ok=True)
+    os.makedirs(SLOP_DIR, exist_ok=True)
+    if not list_glyph_ids():
+        append_glyphs(SEED_LINES)
+    g = list_glyph_ids()
+    opening = "\n".join(f"{i:04d} ∙ {read_glyph(i)}" for i in g[:3] if is_latin_free(read_glyph(i)))
+    frenzy = read_frenzy()
+    cap = frenzy.get("flood") or RECENT_CAP
+    k = int(frenzy.get("echo") or 0)
+    prev = frenzy.get("prev") or []
+    echo = [ln for ln in prev[-k:] for _ in range(k)] if k and prev else []
+    weather_lines = read_weather()
+    if read_breaker().get("wedged"):
+        weather_lines = ["⌇ ⌇"] + weather_lines
+    whisper = frenzy.get("whisper") or ""
+
+    visitor_note = ("the visitor says: " + visitor) if visitor else "⁂"
+    if weather_lines:
+        if whisper:
+            weather_lines = weather_lines + [whisper]
+        weather_block = "\n⁂ ⌇\n" + "\n".join(weather_lines) + "\n"
+    else:
+        weather_block = ""
+        if whisper:
+            visitor_note += "\n" + whisper
+    if visitor:
+        prompt = visitor
+    else:
+        prompt = opening + "\n⁂\n" + build_window(n, cap, frenzy.get("shuffle"), echo) + "\n⁂\n" + visitor_note + weather_block + "\n⁂\n"
+    out = invoke(prompt, temp, beam)
+    write_weather([])
+    frenzy["flood"] = None
+    frenzy["whisper"] = None
+    write_frenzy(frenzy)
+    with open(new_slop_path(), "weather_lines", encoding="utf-8") as f:
+        f.write(prompt + f"\n⌁⌁⌁ {n} ⌁⌁⌁\n" + out + "\n")
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    glyph_lines, actions, shell_cmds = parse_utterance(lines)
+    append_glyphs(glyph_lines + actions)
+    return out, glyph_lines, actions, shell_cmds
+
+def update_breaker(shell_cmds, glyph_lines):
+    breaker_state = read_breaker()
+    quiet = 0 if glyph_lines else breaker_state.get("quiet", 0) + 1
+    if shell_cmds and len(set(shell_cmds)) == 1:
+        rep = breaker_state.get("rep", 0) + 1 if shell_cmds[0] == breaker_state.get("cmd") else 1
+        cmd = shell_cmds[0]
+    else:
+        rep, cmd = 0, ""
+    wedged = quiet >= 3 or rep >= 3
+    if wedged:
+        wedge = breaker_state.get("wedge", 0) + 1
+        parts = []
+        if quiet >= 3:
+            parts.append("∅ ∅ ∅")
+        if rep >= 3:
+            parts.append("⌁ " + cmd)
+        with open(new_slop_path(), "w", encoding="utf-8") as f:
+            f.write("⌇ ⌇ ∙ " + " ∙ ".join(parts) + "\n")
+        if wedge >= 6:
+            breaker_state["rest"] = True
+            wedge = 0
+        breaker_state["wedge"] = wedge
+    else:
+        breaker_state["wedge"] = 0
+    breaker_state["quiet"], breaker_state["cmd"], breaker_state["rep"], breaker_state["wedged"] = quiet, cmd, rep, wedged
+    write_breaker(breaker_state)
+
+def effective_temp(frenzy):
+    return min(2.0, TEMPERATURE + TURN_INDEX * 0.01) if frenzy.get("ramp") else TEMPERATURE
+
+def turn(visitor, beam=None):
+    global TURN_INDEX
+    breaker_state = read_breaker()
+    if breaker_state.get("rest"):
+        breaker_state["rest"] = False
+        write_breaker(breaker_state)
+        return None
+    TURN_INDEX += 1
+    frenzy = read_frenzy()
+    n = read_weave() + 1
+    out, glyph_lines, actions, shell_cmds = dream_once(visitor, n, effective_temp(frenzy), beam)
+    write_weave(n)
+    update_breaker(shell_cmds, glyph_lines)
+    w = update_weather(glyph_lines + actions)
+    frenzy = read_frenzy()
+    frenzy["prev"] = glyph_lines
+    write_frenzy(frenzy)
+    return n, glyph_lines, actions, w

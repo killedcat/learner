@@ -1,0 +1,286 @@
+
+import importlib.util, json, os, re, sys, threading, time, urllib.parse, urllib.request, webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.machinery import SourceFileLoader
+
+REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_PORT = int(os.environ.get("GLASS_PORT", "8476"))
+gloss_loader = SourceFileLoader("gloss", os.path.join(REPO_DIR, "gloss"))
+gloss_spec = importlib.util.spec_from_loader("gloss", gloss_loader)
+gloss_module = importlib.util.module_from_spec(gloss_spec)
+gloss_loader.exec_module(gloss_module)
+
+PAGE_HTML = r"""<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>▒</title>
+</head>
+<body>
+<div id="⌇"></div>
+<div>
+<input id="⊗" spellcheck="false" autocomplete="off">
+<button id="⊙">∿</button>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const log = $("⌇");
+function line(text) {
+  const d = document.createElement("div");
+  d.textContent = text;
+  log.appendChild(d);
+  log.scrollTop = log.scrollHeight;
+  return d;
+}
+function bubble(translation, glyphs) {
+  const box = document.createElement("div");
+  const main = document.createElement("div");
+  main.textContent = Array.isArray(translation) ? translation.join("\n") : (translation || "");
+  box.appendChild(main);
+  const det = document.createElement("details");
+  const sum = document.createElement("summary");
+  sum.textContent = "⌇";
+  det.appendChild(sum);
+  const raw = document.createElement("div");
+  det.appendChild(raw);
+  const mech = document.createElement("div");
+  mech.textContent = (glyphs || []).join("\n");
+  det.appendChild(mech);
+  box.appendChild(det);
+  log.appendChild(box);
+  log.scrollTop = log.scrollHeight;
+  return {box, main, raw, mech};
+}
+async function decode(glyphs, b) {
+  try {
+    const r = await (await fetch("/∇", {method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({"∿": glyphs})})).json();
+    if (r["∇"] && r["∇"].length && (Array.isArray(r["∇"]) ? r["∇"].join("").trim() : String(r["∇"]).trim()))
+      b.main.textContent = Array.isArray(r["∇"]) ? r["∇"].join("\n") : r["∇"];
+  } catch (e) {}
+}
+function show(j) {
+  if (j["✗"]) { line("✗ ∙ " + j["✗"]); return; }
+  if (j["∅"]) { line("∅ ∙ ⌛"); return; }
+  const b = bubble(j["∇"], j["⊙"]);
+  if (j["Ο"]) b.raw.textContent = j["Ο"];
+  if ((!j["∇"] || !j["∇"].length) && j["⊙"]) decode(j["⊙"], b);
+}
+async function stream(resp) {
+  const b = bubble([], []);
+  const rd = resp.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const {done, value} = await rd.read();
+    if (done) break;
+    buf += dec.decode(value, {stream: true});
+    let k;
+    while ((k = buf.indexOf("\n\n")) >= 0) {
+      const chunk = buf.slice(0, k);
+      buf = buf.slice(k + 2);
+      if (!chunk.startsWith("data: ")) continue;
+      const p = chunk.slice(6);
+      if (p === "[DONE]") continue;
+      let j;
+      try { j = JSON.parse(p); } catch (e) { continue; }
+      if (j["✗"]) { b.box.remove(); line("✗ ∙ " + j["✗"]); continue; }
+      if (j["∅"]) { b.box.remove(); line("∅ ∙ ⌛"); continue; }
+      if (j["∇"] !== undefined && j["∇"] !== null)
+        b.main.textContent = Array.isArray(j["∇"]) ? j["∇"].join("\n") : j["∇"];
+      if (j["Ο"]) b.raw.textContent = j["Ο"];
+      if (j["⊙"]) {
+        b.mech.textContent = j["⊙"].join("\n");
+        if (!j["∇"] || !j["∇"].length) decode(j["⊙"], b);
+      }
+    }
+  }
+}
+async function send() {
+  const text = $("⊗").value;
+  if (!text.trim()) return;
+  $("⊗").value = "";
+  line(text);
+  try {
+    const r = await fetch("/⊙", {method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({"∿": text, "∿stream": true})});
+    if ((r.headers.get("Content-Type") || "").indexOf("text/event-stream") >= 0) {
+      await stream(r);
+    } else {
+      show(await r.json());
+    }
+  } catch (e) { line("✗ ∙ ⌛"); }
+}
+$("⊙").addEventListener("click", send);
+$("⊗").addEventListener("keydown", e => { if (e.key === "Enter") send(); });
+</script>
+</body>
+</html>
+"""
+
+ENCODED_MESSAGE = "7472616∿736⊃6174652065616368206⊃696∿6520696∿746⁂20706⊃61696∿20656∿676⊃6973682∿207265706⊃792077697468206⁂6∿6⊃7920746865207472616∿736⊃6174696⁂6∿732⊃206⁂6∿6520706572206⊃696∿652⊃20696∿207468652073616⊂65206⁂726465722∿"
+
+def load_dream(dream_root, dream_hint):
+    os.environ["DREAM_ROOT"] = dream_root
+    if dream_hint:
+        if dream_hint[0] == "χ":
+            os.environ["DREAM_OPENCODE_MODEL"] = dream_hint[1]
+        elif dream_hint[0] == "λ":
+            os.environ["DREAM_ENDPOINT"] = dream_hint[1]
+    else:
+        os.environ.pop("DREAM_ENDPOINT", None)
+        os.environ.pop("DREAM_OPENCODE_MODEL", None)
+    dream_loader = SourceFileLoader("dream", os.path.join(REPO_DIR, "dream"))
+    dream_spec = importlib.util.spec_from_loader("dream", dream_loader)
+    dream_module = importlib.util.module_from_spec(dream_spec)
+    dream_loader.exec_module(dream_module)
+    return dream_module
+
+def create_server(port=DEFAULT_PORT, coins_path=None, dream_root=None, dream_hint=None):
+    glossary = gloss_module.parse_glossary()
+    coin_ledger = gloss_module.CoinLedger(coins_path if coins_path is not None else gloss_module.COINS_PATH)
+    dream_module = load_dream(dream_root, dream_hint) if dream_root else None
+
+    READER_URL = os.environ.get("MEMBRANE_READER", "http://127.0.0.1:8474")
+
+    class GlassHandler(BaseHTTPRequestHandler):
+        def respond(self, status, content_type, payload):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def send_json(self, payload):
+            self.respond(200, "application/json; charset=utf-8",
+                    json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+        def start_sse(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+
+        def send_sse(self, d):
+            self.wfile.write(("data: " + json.dumps(d, ensure_ascii=False) + "\n\n").encode("utf-8"))
+            self.wfile.flush()
+
+        def end_sse(self):
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+        def do_GET(self):
+            url_path = urllib.parse.unquote(self.path)
+            route_path = url_path.split("?")[0]
+            if route_path in ("/", "/index.html"):
+                self.respond(200, "text/html; charset=utf-8", PAGE_HTML.encode("utf-8"))
+            else:
+                self.respond(404, "text/plain; charset=utf-8", "✗ ∙ ∅".encode("utf-8"))
+
+        def do_POST(self):
+            url_path = urllib.parse.unquote(self.path)
+
+            def fetch_decoded(glyph_lines):
+
+                try:
+                    rq = urllib.request.Request(READER_URL.rstrip("/") + "/decode",
+                                                data=json.dumps({"∿": glyph_lines}).encode("utf-8"),
+                                                headers={"Content-Type": "application/json"})
+                    with urllib.request.urlopen(rq, timeout=60) as r:
+                        return json.loads(r.read().decode("utf-8")).get("∇") or []
+                except Exception:
+
+                    return []
+
+            def emit_sse_event(partial):
+                try:
+                    self.send_sse({"∇": partial.get("∇"), "Ο": partial.get("Ο")})
+                except Exception:
+                    pass
+
+            if url_path == "/⊙" and dream_module:
+                try:
+                    content_length = int(self.headers.get("Content-Length", "0"))
+                    request_body = json.loads(self.rfile.read(content_length).decode("utf-8"))
+                    whisper, _ = gloss_module.segment_text(str(request_body.get("∿", "")), glossary, coin_ledger)
+                    if not whisper:
+                        whisper = gloss_module.encode_to_glyphs(str(request_body.get("∿", "")))[:6]
+                    frenzy_state = dream_module.read_frenzy()
+                    frenzy_state["whisper"] = whisper
+                    dream_module.write_frenzy(frenzy_state)
+                    if request_body.get("∿stream"):
+                        self.start_sse()
+                        try:
+                            turn_result = dream_module.turn(str(request_body.get("∿", "")), emit_sse_event)
+                        except Exception:
+                            self.send_sse({"✗": "⌛"})
+                            self.end_sse()
+                            return
+                        if turn_result is None:
+                            self.send_sse({"∅": True})
+                        else:
+                            glyph_lines = turn_result[1] + turn_result[2]
+                            self.send_sse({"⊙": glyph_lines, "∇": fetch_decoded(glyph_lines)})
+                        self.end_sse()
+                        return
+                    try:
+                        turn_result = dream_module.turn(str(request_body.get("∿", "")))
+                    except Exception:
+                        self.send_json({"✗": "⌛"})
+                        return
+                    if turn_result is None:
+                        self.send_json({"∅": True})
+                    else:
+                        glyph_lines = turn_result[1] + turn_result[2]
+                        self.send_json({"⊙": glyph_lines, "∇": fetch_decoded(glyph_lines)})
+                except Exception:
+                    self.send_json({"✗": "⌛"})
+            elif url_path == "/∇":
+                try:
+                    n = int(self.headers.get("Content-Length", "0"))
+                    body = self.rfile.read(n)
+                    rq = urllib.request.Request(READER_URL.rstrip("/") + "/decode", data=body, headers={"Content-Type": "application/json"})
+                    with urllib.request.urlopen(rq, timeout=280) as r:
+                        resp = r.read()
+                    self.respond(200, "application/json; charset=utf-8", resp)
+                except Exception as decode_error:
+                    self.respond(500, "text/plain; charset=utf-8", repr(decode_error)[:500].encode("utf-8"))
+            else:
+                self.respond(404, "text/plain; charset=utf-8", "✗ ∙ ∅".encode("utf-8"))
+
+        def log_message(self, *status):
+            pass
+
+    return ThreadingHTTPServer(("127.0.0.1", port), GlassHandler)
+
+def main(argv):
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except AttributeError:
+            pass
+    os.environ.setdefault("DREAM_MAX_TOKENS", "2000")
+    port = DEFAULT_PORT
+    if "--port" in argv:
+        port_arg = argv.index("--port")
+        if port_arg + 1 < len(argv):
+            port = int(argv[port_arg + 1])
+    dream_hint = None
+    if os.environ.get("DREAM_ENDPOINT"):
+        dream_hint = ("λ", os.environ["DREAM_ENDPOINT"])
+    elif os.environ.get("DREAM_OPENCODE_MODEL"):
+        dream_hint = ("χ", os.environ["DREAM_OPENCODE_MODEL"])
+    server = create_server(port, dream_root=REPO_DIR, dream_hint=dream_hint)
+    base_url = f"http://127.0.0.1:{server.server_address[1]}/"
+    print("▒ ∙ " + base_url)
+    threading.Timer(0.3, lambda: webbrowser.open(base_url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+if __name__ == "__main__":
+    main(sys.argv)

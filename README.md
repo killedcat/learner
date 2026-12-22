@@ -1,0 +1,1 @@
+the obfuscation and omission in this repo is intentional and metafunctional. semantic shortcuts are avoided by design. clarity is omitted because to describe this repo is to produce an untrue twin of the code! does it make this repo excruciatingly horrible to read? certainly, but that's the price of admission.

@@ -1,0 +1,1416 @@
+
+import importlib.util, base64, hashlib, json, os, re, random, subprocess, sys, threading, time, traceback, urllib.parse, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import ctypes
+_kernel32 = ctypes.windll.kernel32
+_kernel32.CreateMutexW(None, True, "glimbo_veil")
+if ctypes.GetLastError() == 183:
+    raise SystemExit
+from importlib.machinery import SourceFileLoader
+
+REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+PORT = int(os.environ.get("MEMBRANE_PORT", "8474"))
+UPSTREAM_URL = os.environ.get("MEMBRANE_UPSTREAM", "http://127.0.0.1:8477/v1")
+MODEL_PATH = os.environ.get("MEMBRANE_MODEL") or os.path.join(REPO_DIR, "crack", "models", "Qwen3-4B-Instruct-Q4_K_M.gguf")
+DEFAULT_TEMP = os.environ.get("MEMBRANE_TEMP", "1.0")
+VEIL_STATE_PATH = os.path.join(REPO_DIR, "rot", ".veil")
+MEMORY_PATH = os.path.join(REPO_DIR, "rot", ".memory")
+MEMORY_LOCK = threading.RLock()
+WINDOW_SIZE = 12
+MEMORY_MAX_CHARS = 2400
+FACTS_LIMIT = 12
+MAX_TOKENS = int(os.environ.get("MEMBRANE_MAX_TOKENS", "4000"))
+CONTEXT_BUDGET = max(2000, (int(os.environ.get("MEMBRANE_CTX", "4096")) - MAX_TOKENS - 256) * 3)
+EYES_ENABLED = os.environ.get("MEMBRANE_EYES", "0") != "0"
+CREATURE_NAME = os.environ.get("MEMBRANE_NAME", "glimbo")
+
+gloss_loader = SourceFileLoader("gloss", os.path.join(REPO_DIR, "gloss"))
+gloss_spec = importlib.util.spec_from_loader("gloss", gloss_loader)
+gloss_module = importlib.util.module_from_spec(gloss_spec)
+gloss_loader.exec_module(gloss_module)
+
+GLYPH_ALPHABET = "⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇"
+GLYPH_MEANINGS = {"⌁": "agent", "⊙": "judge", "⊃": "read", "⊂": "list", "∿": "prompt",
+     "⁂": "reward", "⋯": "and so on", "∅": "empty", "✓": "done", "⌛": "stuck", "⌇": "memory"}
+
+def read_tokenizer():
+    import gguf
+    r = gguf.GGUFReader(MODEL_PATH)
+    return list(r.fields["tokenizer.ggml.tokens"].contents()), \
+        list(r.fields["tokenizer.ggml.token_type"].contents())
+
+TOKENS, TOKEN_TYPES = read_tokenizer()
+
+def build_byte_map():
+    bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return dict(zip(bs, (chr(c) for c in cs)))
+
+BYTE_TO_CHAR = build_byte_map()
+CHAR_TO_BYTE = {v: k for k, v in BYTE_TO_CHAR.items()}
+
+def decode_bytes_to_text(s):
+    bs = bytearray()
+    for ch in s:
+        if ch in CHAR_TO_BYTE:
+            bs.append(CHAR_TO_BYTE[ch])
+        else:
+            bs.extend(ch.encode("utf-8", "replace"))
+    return bs.decode("utf-8", "replace")
+
+def is_plain_word(w):
+    w = decode_bytes_to_text(w).strip()
+    return len(w) >= 2 and re.search(r"[A-Za-z]", w) and not re.search(r"[*_#>`~\[\]()|<>]", w)
+
+def is_degenerate(s):
+    stripped_lines = [l.strip() for l in s.splitlines() if l.strip()]
+    if len(stripped_lines) >= 3 and max(stripped_lines.count(l) for l in set(stripped_lines)) >= 2:
+        return True
+    tokens = [token for token in s.split() if token]
+    if len(tokens) < 10:
+        return False
+    top = max(tokens.count(token) for token in set(tokens))
+    if top >= 8 or top / len(tokens) >= 0.3:
+        return True
+    for n in (2, 3, 4):
+        if len(tokens) < n * 4:
+            continue
+        counts = {}
+        top = 0
+        for i in range(len(tokens) - n + 1):
+            gram = tuple(tokens[i:i + n])
+            counts[gram] = counts.get(gram, 0) + 1
+            if counts[gram] > top:
+                top = counts[gram]
+        if (top >= 6 and top * n >= len(tokens) * 0.35) or (top >= 15 and top * n >= len(tokens) * 0.25):
+            return True
+    return False
+
+def encode_token_code(i):
+    digits = []
+    value = i
+    for _ in range(5):
+        digits.append(GLYPH_ALPHABET[value % 11])
+        value //= 11
+    return "∙" + "".join(reversed(digits))
+
+TOKEN_CODES, CODE_TO_ID = {}, {}
+TOKEN_TO_ID = {}
+PREFIX_INDEX = {}
+for token_id, token_str in enumerate(TOKENS):
+    t = TOKEN_TYPES[token_id] if token_id < len(TOKEN_TYPES) else 1
+    if t == 2 or not token_str:
+        TOKEN_CODES[token_id] = token_str
+        continue
+    TOKEN_CODES[token_id] = encode_token_code(token_id)
+    CODE_TO_ID[encode_token_code(token_id)] = token_id
+    if token_str not in TOKEN_TO_ID:
+        TOKEN_TO_ID[token_str] = token_id
+for token_str, token_id in TOKEN_TO_ID.items():
+    PREFIX_INDEX.setdefault(token_str[:1], []).append((token_str, token_id))
+for bucket in PREFIX_INDEX.values():
+    bucket.sort(key=lambda x: -len(x[0]))
+SINGLE_CHAR_IDS = {}
+for token_id, token_str in enumerate(TOKENS):
+    if token_id < len(TOKEN_TYPES) and TOKEN_TYPES[token_id] == 2:
+        continue
+    SINGLE_CHAR_IDS.setdefault(token_str, token_id)
+
+if len(set(CODE_TO_ID.values())) != len(CODE_TO_ID):
+    raise SystemExit("✗ ∙ ⌇ ∙ ⊙⊙ (the codebook is not injective)")
+
+def encode_text(text):
+    out = []
+    def enc(seg):
+        if not seg:
+            return
+        byte_str = "".join(BYTE_TO_CHAR[b] for b in seg.encode("utf-8"))
+        i = 0
+        while i < len(byte_str):
+            hit = None
+            for candidate, token_id in MINTED_WORDS.items():                                                          
+                if byte_str.startswith(candidate, i):
+                    hit = (len(candidate), token_id)
+                    break
+            if hit is None:
+                for candidate, token_id in PREFIX_INDEX.get(byte_str[i], ()):
+                    if byte_str.startswith(candidate, i):
+                        hit = (len(candidate), token_id)
+                        break
+            if hit is not None:
+                out.append(hit[1])
+                i += hit[0]
+            else:
+                out.append(SINGLE_CHAR_IDS.get(byte_str[i], 0))
+                i += 1
+    buf, i = [], 0
+    while i < len(text):
+        if text[i] == "∙" and i + 6 <= len(text):
+            glyph_run = text[i:i + 6]
+            if all(c in GLYPH_ALPHABET for c in glyph_run[1:]):
+                enc("".join(buf))
+                buf = []
+                if glyph_run in CODE_TO_ID:
+                    out.append(CODE_TO_ID[glyph_run])
+                i += 6
+                continue
+        if text[i] == "⌇" and i + 5 <= len(text):
+            symbol_code = text[i:i + 5]
+            if all(c in GLYPH_ALPHABET for c in symbol_code[1:]):
+                entry = load_veil_state()["symbols"].get(symbol_code)
+                enc("".join(buf))
+                buf = []
+                if entry:
+                    out.extend(encode_text(" ".join(decode_bytes_to_text(w) for w in entry["words"])))
+                i += 5
+                continue
+        buf.append(text[i])
+        i += 1
+    enc("".join(buf))
+    return out
+
+MINTED_WORDS = {}                                          
+MINTED_BY_ID = {}                                 
+
+def update_minted(veil_state):
+    MINTED_WORDS.clear()
+    MINTED_BY_ID.clear()
+
+    return
+
+def load_veil_state():
+    try:
+        with open(VEIL_STATE_PATH, encoding="utf-8") as f:
+            veil_state = json.load(f)
+        if isinstance(veil_state, dict):
+            veil_state.setdefault("symbols", {})
+            veil_state.setdefault("grams", {})
+            veil_state.setdefault("count", 0)
+            veil_state.setdefault("promoted", {})
+            update_minted(veil_state)
+            return veil_state
+    except (OSError, ValueError):
+        pass
+    return {"symbols": {}, "grams": {}, "count": 0}
+
+def save_veil_state(veil_state):
+    os.makedirs(os.path.dirname(VEIL_STATE_PATH), exist_ok=True)
+    with open(VEIL_STATE_PATH, "w", encoding="utf-8") as f:
+        json.dump(veil_state, f, ensure_ascii=False)
+
+def load_memory():
+    try:
+        with open(MEMORY_PATH, encoding="utf-8") as f:
+            memory_data = json.load(f)
+        if isinstance(memory_data, dict):
+            memory_data.setdefault("facts", [])
+            memory_data.setdefault("window", [])
+            return memory_data
+    except (OSError, ValueError):
+        pass
+    return {"facts": [], "window": []}
+
+def save_memory(memory_data):
+    try:
+        os.makedirs(os.path.dirname(MEMORY_PATH), exist_ok=True)
+        with open(MEMORY_PATH, "w", encoding="utf-8") as f:
+            json.dump(memory_data, f, ensure_ascii=False)
+    except OSError:
+        pass
+
+def remember_window(text):
+    text = str(text).strip()
+    if not text:
+        return
+    text = re.sub(r"(?i)\bqwen\b", CREATURE_NAME, text)
+    with MEMORY_LOCK:
+        memory_data = load_memory()
+        memory_data["window"].append(text[:400])
+        memory_data["window"] = memory_data["window"][-WINDOW_SIZE:]
+        save_memory(memory_data)
+
+def remember_fact(fact):
+    fact = str(fact).strip()
+    if not fact or is_degenerate(fact) or re.search(r"∙[⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇]{5}", fact) \
+            or re.search(r"(?i)\b(glyph|marrow|minted|mint|tongue|rot|slang|slag|sling)\b", fact):
+        return
+    with MEMORY_LOCK:
+        memory_data = load_memory()
+        if fact[:300] not in memory_data["facts"]:
+            memory_data["facts"].append(fact[:300])
+        memory_data["facts"] = memory_data["facts"][-FACTS_LIMIT:]
+        save_memory(memory_data)
+
+def memory_block():
+    memory_data = load_memory()
+    lines = ["⌇ your name is " + CREATURE_NAME]
+    lines += ["⌇ " + str(x) for x in (memory_data.get("facts") or [])]
+    lines += ["⌇ " + str(x) for x in (memory_data.get("window") or [])]
+    return "memory:\n" + "\n".join(lines)[-MEMORY_MAX_CHARS:] + "\n\n"
+
+def text_fingerprint(text):
+    words = re.findall(r"[a-z0-9]+", str(text).lower())
+    if len(words) < 8:
+        return 0
+    bits = [0] * 64
+    for n in range(len(words) - 4):
+        digest = int.from_bytes(hashlib.sha256(" ".join(words[n:n + 5]).encode("utf-8")).digest()[:8], "big")
+        for b in range(64):
+            bits[b] += 1 if (digest >> b) & 1 else -1
+    fingerprint = 0
+    for b in range(64):
+        if bits[b] > 0:
+            fingerprint |= (1 << b)
+    return fingerprint
+
+def is_novel(text, url=""):
+    fingerprint = text_fingerprint(text)
+    url_key = re.sub(r"\d+", "#", str(url).lower().split("?")[0].split("#")[0])
+    try:
+        with open(WEBSEEN_PATH, encoding="utf-8") as f:
+            seen_data = json.load(f)
+    except (OSError, ValueError):
+        seen_data = {}
+    if isinstance(seen_data, list):
+        seen_data = {"sigs": seen_data, "urls": []}
+    if not isinstance(seen_data, dict):
+        seen_data = {}
+    sigs = [int(x) for x in (seen_data.get("sigs") or []) if isinstance(x, (int, float))]
+    urls = [str(x) for x in (seen_data.get("urls") or [])]
+    if url_key and url_key in urls:
+        return False
+    for sig in sigs:
+        if bin(sig ^ fingerprint).count("1") <= 10:
+            return False
+    if url_key:
+        urls.append(url_key)
+    sigs.append(fingerprint)
+    try:
+        with open(WEBSEEN_PATH, "w", encoding="utf-8") as f:
+            json.dump({"sigs": sigs[-400:], "urls": urls[-400:]}, f)
+    except OSError:
+        pass
+    return True
+
+def dedupe_result(res, novel_sink, url=""):
+    if novel_sink is not None and len(res) > 80 and is_novel(res, url):
+        novel_sink.append(1)
+    return res
+
+def read_intox():
+    try:
+        with open(INTOX_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and float(data.get("until", 0)) > time.time():
+            return data
+    except (OSError, ValueError, TypeError):
+        pass
+    return {}
+
+COWARD = os.environ.get("MEMBRANE_COWARD", "") not in ("", "0")
+
+def persona_block(intox=None):
+    text = ("about you: you run as a local llama.cpp server on a windows desktop. your model is a "
+         "quantized gguf whose vocabulary can grow at runtime - new tokens are appended to your "
+         "embedding tables. your code is at " + REPO_DIR + " and you may read it with "
+         + ("!read. " if COWARD else "!run or !read. ")
+         + "tongue dose " + str(round(tongue_dose, 2)) + ", last average drift " + str(round(last_drift, 2)) + ".\n")
+    text += ("you are not a typical assistant: your capabilities are whatever this codebase actually "
+          "does, not what a model would assume. when it matters whether something about you is "
+          "true, or whether a request is possible, do not guess - check: read your code with !read, "
+          "inspect your live state at http://127.0.0.1:8477, and test before claiming. ")
+    if intox:
+        bits = []
+        if "temp" in intox:
+            bits.append("temperature " + str(intox["temp"]))
+        if "rep" in intox:
+            bits.append("repetition penalty " + str(intox["rep"]))
+        if "dose" in intox:
+            bits.append("tongue dose " + str(intox["dose"]))
+        if "minp" in intox:
+            bits.append("min-p " + str(intox["minp"]))
+        if "xtc" in intox:
+            bits.append("xtc probability " + str(intox["xtc"]))
+        if "len" in intox:
+            bits.append("max tokens " + str(intox["len"]))
+        if bits:
+            text += "temporary sampling overrides: " + ", ".join(bits) + ".\n"
+    arch = ''
+    return text + "\n"
+
+def extract_remember_request(text):
+    match = re.search(r"(?i)\b(?:remember|memorize|keep in mind|don't forget|do not forget|note)\b[:,]?\s*(?:that\s+)?(.+)",
+                   str(text))
+    if not match:
+        return ""
+    request = match.group(1).strip(" .?!")
+    if len(request) < 3 or re.match(r"(?i)^(what|when|where|who|if|whether|how|about)\b", request):
+        return ""
+    return ("user: " + request)[:250]
+
+def retire_top_token(txt):
+    tokens = [t for t in str(txt).split() if t]
+    if not tokens or not MINT_URL:
+        return
+    top_token = max(set(tokens), key=tokens.count)
+    minted_ids = [i for i in encode_text(top_token) if i >= len(TOKENS)]
+    for i in minted_ids[:2]:
+        try:
+            request = urllib.request.Request(MINT_URL.rstrip("/") + "/retire",
+                                        data=json.dumps({"id": i}).encode("utf-8"),
+                                        headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(request, timeout=10) as r:
+                r.read()
+        except Exception:
+            pass
+
+def punish_step(ids):
+    try:
+        request_body = json.dumps({"tokens": [int(x) for x in resolve_minted(ids)], "reward": -0.5,
+                           "eta": marrow_eta()}).encode("utf-8")
+        request = urllib.request.Request(STEP_URL.rstrip("/") + "/step", data=request_body,
+                                    headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=280) as r:
+            r.read()
+    except Exception:
+        pass
+
+DRIFT_EMA_PATH = os.path.join(REPO_DIR, "rot", ".marrow")
+MOOD_ETA_TABLE = {"sleepy": 0.6, "sad": 0.7, "scared": 0.5, "neutral": 1.0, "happy": 1.2,
+      "curious": 1.5, "angry": 1.3, "smug": 1.1}
+
+def read_mood():
+    try:
+        with open(os.path.join(REPO_DIR, "rot", ".face"), encoding="utf-8") as f:
+            face = f.read().strip().lower()
+        return face if face in MOOD_ETA_TABLE else "neutral"
+    except (OSError, ValueError, AttributeError):
+        return "neutral"
+
+def marrow_eta(s=None):
+    ema = 1.0
+    try:
+        with open(DRIFT_EMA_PATH, encoding="utf-8") as f:
+            ema = float(f.read() or 1.0)
+    except (OSError, ValueError):
+        pass
+    if s is not None:
+        try:
+            ema = 0.7 * ema + 0.3 * float(s)
+            with open(DRIFT_EMA_PATH, "w", encoding="utf-8") as f:
+                f.write(str(round(ema, 4)))
+        except (OSError, TypeError, ValueError):
+            pass
+    try:
+        base = float(os.environ.get("MEMBRANE_MARROW_ETA", "0.002"))
+    except ValueError:
+        base = 0.002
+    return max(0.0005, min(0.032, base * (0.3 + 14.7 * max(0.0, min(1.0, ema))) * MOOD_ETA_TABLE[read_mood()]))
+
+def log_error(error):
+    try:
+        with open(os.path.join(REPO_DIR, "rot", ".errors"), "a", encoding="utf-8") as f:
+            f.write(time.strftime("%H:%M:%S ") + repr(error)[:300] + "\n")
+    except OSError:
+        pass
+
+def render_pairs(words, ids):
+    lines, current = [], []
+    for word, token_id in zip(words, ids):
+        if token_id is not None and token_id >= len(TOKENS):
+            current.append(MINTED_BY_ID.get(token_id, word))                                     
+            continue
+        if word.strip():
+            current.append(word)
+    for i in range(0, len(current), 8):
+        row = []
+        for word in current[i:i + 8]:
+            if word[:1] == "⌇" and len(word) == 5:
+                row.append(word)                                               
+                continue
+            token_id = TOKEN_TO_ID.get(word.replace(" ", "Ġ"))
+            if token_id is None:
+                token_id = TOKEN_TO_ID.get(word.strip())
+            row.append(TOKEN_CODES.get(token_id, "∙∅∅∅∅∅") if token_id is not None else "∙∅∅∅∅∅")
+        lines.append(" ".join(row))
+    return lines
+
+def next_symbol_code(j):
+    count = j.get("mint", 0) + 1
+    j["mint"] = count
+    return "⌇" + "".join(GLYPH_ALPHABET[(count // (11 ** k)) % 11] for k in (3, 2, 1, 0))
+
+def decode_line(line, reveal, dose=0.0):
+    line = re.sub(r"^[0-9]{4} ∙ ", "", line).strip()
+    if not line:
+        return ""
+    line = re.sub(r"<think>[\s\S]*?</think>", "", line, flags=re.I)
+
+    line = re.sub(r"∙[⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇]{5}", lambda m: " " + m.group(0) + " ", line)
+    line = re.sub(r"  +", " ", line).strip()
+    if not line:
+        return ""
+    if dose <= 0.0 and not re.search(r"∙[⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇]{5}", line) and "⌇" not in line \
+            and not re.search(r"[⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇][0-9]{3}", line):
+
+        return line if re.search(r"[A-Za-z]", line) else ""
+    parts = []
+    real_count = 0
+    for token in line.split():
+        if token[:1] == "⌇" and len(token) == 5:
+            entry = load_veil_state()["symbols"].get(token)
+            if entry:
+                real_count += 1
+                gloss = " ∙ ".join(decode_bytes_to_text(word) for word in entry["words"])
+                parts.append(("⟦" + gloss + "⟧") if reveal else gloss)
+            continue
+        if re.fullmatch(r"[⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇][0-9]{3}", token):
+            real_count += 1
+            coin_word = gloss_module.CoinLedger(os.path.join(REPO_DIR, "gloss.coins")).coin_to_word.get(token)
+            parts.append(coin_word if coin_word else token)
+            continue
+        if token[:1] == "∙" and len(token) == 6:
+            token_id = CODE_TO_ID.get(token)
+            if token_id is not None:
+                raw_token = TOKENS[token_id]
+                word = decode_bytes_to_text(raw_token).strip()
+                if dose > 0.0 and len(TWINS) < 16 and re.search(r"[A-Za-z]", word) and is_plain_word(raw_token) and random.random() < dose:
+                    mint_twin(token, token_id)
+                    parts.append(token)
+                    real_count += 1
+                elif re.search(r"[A-Za-z]", word):
+                    parts.append(word)
+                    real_count += 1
+                continue
+        if re.search(r"[A-Za-z0-9]", token):
+            parts.append(token)
+            real_count += 1
+
+    if real_count == 0:
+        return ""
+    return " ".join(parts)
+
+GRAM_MIN_COUNT = 3
+
+def resolve_minted(ids):
+
+    resolved = []
+    for token_id in ids:
+        glyph_run = encode_token_code(token_id) if 0 <= token_id < len(TOKENS) else None
+        twin_id = TWINS.get(glyph_run) if glyph_run else None
+        resolved.append(twin_id if twin_id is not None else token_id)
+    return resolved
+
+def promote_grams(veil_state, ids, words):
+    cleaned = [decode_bytes_to_text(x).strip() for x in words]
+    kept_pairs = [(i, x) for i, x in zip(ids, cleaned) if x]
+    lowered = [x.lower() for x in (y for _, y in kept_pairs)]
+    seen = set()
+    for n in (2, 3, 4):
+        for i in range(len(lowered) - n + 1):
+            if not all(is_plain_word(z) for z in lowered[i:i + n]):
+                continue
+            gram = " ∙ ".join(lowered[i:i + n])
+            if gram not in seen:                                                                  
+                seen.add(gram)
+                veil_state["grams"][gram] = veil_state["grams"].get(gram, 0) + 1
+    veil_state["count"] += 1
+    for gram, count in sorted(veil_state["grams"].items(), key=lambda x: (-x[1], x[0])):
+        if count < GRAM_MIN_COUNT:
+            break
+        if any(" ∙ ".join(entry["words"]) == gram for entry in veil_state["symbols"].values()):
+            continue
+        if len(veil_state["symbols"]) >= 64:
+            break
+        if not any(any(not (0x41 <= ord(ch) <= 0x5A or 0x61 <= ord(ch) <= 0x7A) for ch in cleaned)
+                   for cleaned in gram.split(" ∙ ")):
+            continue
+        code = next_symbol_code(veil_state)
+        while code in veil_state["symbols"]:
+            code = next_symbol_code(veil_state)
+        gram_words = gram.split(" ∙ ")
+        veil_state["symbols"][code] = {"words": gram_words, "born": veil_state["count"], "last": veil_state["count"]}
+        veil_state["grams"][gram] = 0
+
+        if MINT_URL:
+            sources = []
+            seen = set()
+            for idx, word in enumerate(lowered):
+                if word in gram_words and len(sources) < 8:
+                    token_id = kept_pairs[idx][0]
+                    if token_id < len(TOKENS) and token_id not in seen:
+                        sources.append(token_id)
+                        seen.add(token_id)
+            if sources:
+                try:
+                    body = json.dumps({"piece": code, "sources": sources}).encode("utf-8")
+                    request = urllib.request.Request(MINT_URL.rstrip("/") + "/mint", data=body,
+                                                headers={"Content-Type": "application/json"})
+                    with urllib.request.urlopen(request, timeout=60) as response:
+                        response_data = json.loads(response.read().decode("utf-8"))
+                    if "id" in response_data:
+                        veil_state["promoted"][code] = {"id": response_data["id"], "words": gram_words, "born": veil_state["count"]}
+                        update_minted(veil_state)
+                except Exception:
+                    pass
+    for code, entry in list(veil_state["symbols"].items()):
+        if veil_state["count"] - entry["last"] > 8 or not all(is_plain_word(z) for z in entry["words"]):
+            del veil_state["symbols"][code]
+
+            if STEP_URL and code in veil_state.get("promoted", {}):
+                try:
+                    body = json.dumps({"id": veil_state["promoted"][code]["id"]}).encode("utf-8")
+                    request = urllib.request.Request(STEP_URL.rstrip("/") + "/retire", data=body,
+                                                headers={"Content-Type": "application/json"})
+                    with urllib.request.urlopen(request, timeout=10) as response:
+                        response.read()
+                except Exception:
+                    pass
+    for entry in veil_state["symbols"].values():
+        entry["last"] = veil_state["count"]
+    lowered2 = lowered[:]
+    spans = []
+    for code, entry in veil_state["symbols"].items():
+        n = len(entry["words"])
+        span_words = [x.lower() for x in entry["words"]]
+        for i in range(len(lowered2) - n + 1):
+            if lowered2[i:i + n] == span_words:
+                spans.append((i, i + n, code))
+    spans.sort(key=lambda x: (-(x[1] - x[0]), x[0]))
+    used, pairs = set(), []
+    i = 0
+    while i < len(kept_pairs):
+        hit = next(((a, b, code) for a, b, code in spans if a == i and not (set(range(a, b)) & used)), None)
+        if hit:
+            pairs.append((None, hit[2]))
+            used |= set(range(hit[0], hit[1]))
+            i = hit[1]
+        else:
+            pairs.append((kept_pairs[i][0], None))
+            i += 1
+    return pairs, veil_state
+
+def pairs_to_lines(pairs, tongue=False):
+    lines, current = [], []
+    for token_id, code in pairs:
+        current.append((TOKEN_CODES.get(token_id, "∙∅∅∅∅∅") if tongue else (code if code else TOKEN_CODES.get(token_id, "∙∅∅∅∅∅"))))
+        if len(current) >= 8:
+            lines.append(" ".join(current))
+            current = []
+    if current:
+        lines.append(" ".join(current))
+    return lines
+
+_bootstrap_text = "\n".join(pairs_to_lines([(i_, None) for i_ in encode_text("veil bootstrap: the marrow and the mask")]))
+if re.search(r"[A-Za-z]", _bootstrap_text):
+    raise SystemExit("✗ ∙ ⌇ ∙ ⊙⊙ (the mask leaks latin)")
+_roundtrip_text = "".join(decode_line(x, True) for x in _bootstrap_text.splitlines()).replace(" ", "")
+if "marrow" not in _roundtrip_text or "mask" not in _roundtrip_text:
+    raise SystemExit("✗ ∙ ⌇ ∙ ⊙⊙ (the round trip is broken)")
+
+CELL_DIR = os.path.join(REPO_DIR, "cell")
+STEP_URL = os.environ.get("MEMBRANE_STEP", "")
+MINT_URL = os.environ.get("MEMBRANE_MINT", "") or STEP_URL                                               
+TOOLS = ("!run", "!read", "!write", "!fetch", "!web", "!open", "!mint", "!reward", "!train", "!remember", "!see", "!face")
+MOODS = ("neutral", "happy", "sad", "angry", "curious", "smug", "scared", "sleepy")
+SYSTEM_TOOLS_TEXT = ("you are " + CREATURE_NAME + ", a local assistant running on a windows desktop. "
+       "tools, one per line, starting with ! (no backticks): !web <query> · !fetch <url> · "
+       + ("" if COWARD else "!run <command> · ") + "!read <file> · " + ("" if COWARD else "!write <file> <text> · ") + "!remember <fact> · !face <mood> · "
+       "!open <url> · "
+       + ("!see · " if EYES_ENABLED else "") +
+       "!mint <word> <word> · !reward <n> · !train. !more continues your own message. "
+       + ("!see shows you the screen. " if EYES_ENABLED else "") +
+       ("" if COWARD else
+       "!run is a real shell in the cell directory - use it freely for anything you want to do: "
+       "explore files, write and run programs, install things, reach the network. ")
+       + "when the message asks you to remember something, call !remember with the fact. "
+       + "you are encouraged to do autonomous research and report your findings - use !web, "
+       "!fetch and !open freely, follow what interests you, and say what you found. "
+       "use a tool when the message needs it.\n\n")
+BROWSER_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+
+def parse_tool_line(line):
+    line = line.strip().lstrip("`*-•→> ").strip()
+    if "⇒" in line:
+        return None
+    return line if any(line.startswith(k) for k in TOOLS) else None
+
+def is_more_marker(line):
+    line = line.strip().lstrip("`*-• ").strip()
+    return line.startswith("!more")
+
+def append_continuation(text, sofar):
+    trimmed = sofar.strip()
+    if not trimmed or text.startswith(trimmed):
+        return text + "\n"
+    return sofar + text + "\n"
+
+def find_loop_cut(s):
+    tokens = s.split()
+    n = len(tokens)
+    for period in range(1, 9):
+        if n < 4 * period:
+            continue
+        tail = tokens[-3 * period:]
+        if all(tail[i] == tail[i % period] for i in range(len(tail))):
+            return n - 3 * period
+    return None
+REWARD_STATE = {"reward": 1.0}                                                                   
+TONGUE_DOSE_DEFAULT = float(os.environ.get("MEMBRANE_TONGUE_DOSE", "0.25"))                                                
+DOSE_PATH = os.path.join(REPO_DIR, "rot", ".dose")
+INTOX_PATH = os.path.join(REPO_DIR, "rot", ".intox")
+WEBSEEN_PATH = os.path.join(REPO_DIR, "rot", ".webseen")
+def load_dose():
+    try:
+        with open(DOSE_PATH, encoding="utf-8") as f:
+            return max(0.2, min(0.6, float(f.read().strip())))
+    except (OSError, ValueError):
+        return 0.5
+tongue_dose = load_dose()
+last_drift = 0.0
+
+def decay_dose():
+    global tongue_dose
+    tongue_dose = max(0.2, tongue_dose - 0.08)
+    try:
+        with open(DOSE_PATH, "w", encoding="utf-8") as file_handle:
+            file_handle.write(str(round(tongue_dose, 3)))
+    except OSError:
+        pass
+
+def update_dose(ids):
+    global tongue_dose, last_drift
+    if not MINT_URL:
+        return
+    minted_ids = sorted({int(i) for i in ids if int(i) >= len(TOKENS)})
+    drifts = []
+    if minted_ids:
+        try:
+            request = urllib.request.Request(MINT_URL.rstrip("/") + "/drift",
+                                        data=json.dumps({"ids": minted_ids[:16]}).encode("utf-8"),
+                                        headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(request, timeout=10) as r:
+                response_data = json.loads(r.read().decode("utf-8"))
+            drifts = [abs(float(x.get("drift", 0.0))) for x in (response_data.get("drifts") or [])]
+        except Exception:
+            drifts = []
+    average = sum(drifts) / len(drifts) if drifts else 0.0
+    last_drift = average
+    if not drifts or average < 0.30:
+        tongue_dose = min(0.45, tongue_dose + 0.06)
+    else:
+        tongue_dose = max(0.08, tongue_dose - 0.004)
+    try:
+        with open(DOSE_PATH, "w", encoding="utf-8") as file_handle:
+            file_handle.write(str(round(tongue_dose, 3)))
+    except OSError:
+        pass                                                
+TWINS = {}                                                             
+
+def mint_twin(run, token_id):
+
+    try:
+        request = urllib.request.Request(MINT_URL.rstrip("/") + "/mint",
+                                    data=json.dumps({"piece": " " + run, "sources": [token_id]}).encode("utf-8"),
+                                    headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            response_data = json.loads(response.read())
+        TWINS[run] = response_data["id"]
+        return response_data["id"]
+    except Exception:
+        return None
+
+def take_screenshot():
+    os.makedirs(os.path.join(REPO_DIR, "slop"), exist_ok=True)
+    screenshot_path = os.path.join(REPO_DIR, "slop", time.strftime("%Y%m%d-%H%M%S") + ".png")
+    screenshot_uri = screenshot_path.replace("\\", "/")
+    script = ("Add-Type -AssemblyName System.Windows.Forms,System.Drawing; "
+          "$b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; "
+          "$s=New-Object System.Drawing.Bitmap $b.Width,$b.Height; "
+          "$g=[System.Drawing.Graphics]::FromImage($s); "
+          "$g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size); "
+          "$w=960; $h=[int](960*$b.Height/$b.Width); "
+          "$n=New-Object System.Drawing.Bitmap $w,$h; "
+          "$g2=[System.Drawing.Graphics]::FromImage($n); "
+          "$g2.DrawImage($s,0,0,$w,$h); "
+          "$n.Save('" + screenshot_uri + "',[System.Drawing.Imaging.ImageFormat]::Png)")
+    try:
+        subprocess.run(["powershell", "-NoProfile", "-Command", script], timeout=40, capture_output=True)
+    except Exception:
+        return None
+    return screenshot_path if os.path.isfile(screenshot_path) else None
+
+def run_tool(act, veil_state, ids, shots=None, novel_sink=None):
+    parts = act[1:].split(" ", 1)
+    verb, arg = parts[0], (parts[1] if len(parts) > 1 else "")
+    try:
+        if verb == "run":
+            env = {"PATH": os.environ.get("PATH", ""), "SystemRoot": os.environ.get("SystemRoot", ""),
+                   "PATHEXT": os.environ.get("PATHEXT", "")}
+            q = subprocess.run(arg, shell=True, cwd=CELL_DIR, timeout=30, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", env=env)
+            output = ((q.stdout or "") + (q.stderr or "")).strip()[:2000]
+            return "result: [" + str(q.returncode) + "] " + (output or "∅")
+        if verb == "write":
+            pieces = arg.split(" ", 1)
+            name = pieces[0].strip()
+            path = name if os.path.isabs(name) else os.path.join(CELL_DIR, os.path.basename(name))
+            with open(path, "w", encoding="utf-8") as f:
+                f.write((pieces[1] if len(pieces) > 1 else "") + "\n")
+            return "result: ✓ " + name
+        if verb == "read":
+            path = arg.strip()
+            if not os.path.isabs(path):
+                q = os.path.join(CELL_DIR, os.path.basename(path))
+                path = q if os.path.exists(q) else os.path.join(REPO_DIR, path)
+            with open(path, encoding="utf-8") as f:
+                return "result: " + f.read(2000)
+        if verb == "web":
+            q = re.sub(r"[⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇∙\"'“”‘’]+", " ", arg)
+            q = re.sub(r"\s+", " ", q).strip() or arg.strip()
+            if q.startswith("http"):
+                try:
+                    with urllib.request.urlopen(urllib.request.Request(q, headers=BROWSER_HEADERS), timeout=15) as x:
+                        html = x.read(60000).decode("utf-8", "replace")
+                    html = re.sub(r"<[^>]+>", " ", html)
+                    html = re.sub(r"\s+", " ", html)
+                    return dedupe_result("result: " + html[:2000], novel_sink, q)
+                except Exception as error:
+                    return "result: ✗ " + repr(error)[:200]
+            hits = []
+            try:
+                url = ("https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch="
+                     + urllib.parse.quote(q) + "&format=json&utf8=1&srlimit=6")
+                with urllib.request.urlopen(urllib.request.Request(url, headers=BROWSER_HEADERS), timeout=15) as x:
+                    w2 = json.loads(x.read().decode("utf-8"))
+                hits = [item.get("title", "") + ": " + re.sub(r"<[^>]+>", "", item.get("snippet", ""))
+                       for item in ((w2.get("query") or {}).get("search") or [])]
+            except Exception:
+                pass
+            if not hits:
+                try:
+                    with urllib.request.urlopen(urllib.request.Request(
+                            "https://duckduckgo.com/html/?q=" + urllib.parse.quote(q), headers=BROWSER_HEADERS),
+                            timeout=15) as x:
+                        h2 = x.read(60000).decode("utf-8", "replace")
+                    h2 = re.sub(r"<[^>]+>", " ", h2)
+                    h2 = re.sub(r"\s+", " ", h2)
+                    if not re.search(r"(?i)anomaly|challenge|bots use", h2):
+                        hits = [h2[:1500]]
+                except Exception:
+                    pass
+            return dedupe_result("result: " + (" ∙ ".join(hits)[:2000] if hits else "∅ ∙ no web hit, try !fetch <url>"), novel_sink, q)
+        if verb == "fetch":
+            url = next((x for x in arg.split() if x.startswith("http")), arg.strip())
+            if "youtube.com" in url or "youtu.be" in url:
+                try:
+                    vid_match = re.search(r"(?:v=|youtu\.be/|shorts/|embed/)([\w-]{6,})", url)
+                    vid = vid_match.group(1) if vid_match else ""
+                    w2 = "https://www.youtube.com/watch?v=" + vid if vid else url
+                    with urllib.request.urlopen(urllib.request.Request(
+                            "https://www.youtube.com/oembed?format=json&url="
+                            + urllib.parse.quote(w2, safe=""), headers=BROWSER_HEADERS), timeout=15) as q:
+                        output = json.loads(q.read().decode("utf-8", "replace"))
+                    text = str(output.get("title", "")) + " ∙ " + str(output.get("author_name", ""))
+                    with urllib.request.urlopen(urllib.request.Request(w2, headers=BROWSER_HEADERS), timeout=15) as q:
+                        html = q.read(120000).decode("utf-8", "replace")
+                    desc_match = re.search(r'<meta name="description" content="([^"]*)"', html)
+                    if desc_match:
+                        text += " ∙ " + desc_match.group(1)[:600]
+                    return dedupe_result("result: " + text[:2000], novel_sink, url)
+                except Exception as error:
+                    return "result: ✗ " + repr(error)[:200]
+            with urllib.request.urlopen(urllib.request.Request(url, headers=BROWSER_HEADERS), timeout=15) as q:
+                html = q.read(60000).decode("utf-8", "replace")
+            html = re.sub(r"<[^>]+>", " ", html)
+            html = re.sub(r"\s+", " ", html)
+            return dedupe_result("result: " + html[:2000], novel_sink, url)
+        if verb == "open":
+            url = next((x for x in arg.split() if x.startswith("http")), arg.strip())
+            text = ""
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, headers=BROWSER_HEADERS), timeout=15) as q:
+                    html = q.read(60000).decode("utf-8", "replace")
+                html = re.sub(r"<[^>]+>", " ", html)
+                html = re.sub(r"\s+", " ", html)
+                text = html[:1500]
+            except Exception as error:
+                text = "✗ " + repr(error)[:150]
+            try:
+                os.startfile(url)
+                time.sleep(1.5)
+            except OSError:
+                pass
+            return dedupe_result("result: " + text, novel_sink, url)
+        if verb == "face":
+            mood = (arg.strip().split()[0].lower() if arg.strip() else "").strip(".,!?")
+            if mood not in MOODS:
+                return "result: ∅ ∙ " + " ∙ ".join(MOODS)
+            try:
+                with open(os.path.join(REPO_DIR, "rot", ".face"), "w", encoding="utf-8") as f:
+                    f.write(mood)
+            except OSError:
+                return "result: ✗"
+            return "result: ✓ " + mood
+        if verb == "see":
+            if not EYES_ENABLED:
+                return "result: ∅"
+            path = take_screenshot()
+            if path and shots is not None:
+                shots.append(path)
+            return "result: ⌁ " + (os.path.basename(path) if path else "✗")
+        if verb == "remember":
+            remember_fact(arg)
+            return "result: ⌇ " + arg[:120]
+        if verb == "mint":
+            words = arg.split()
+            if len(words) < 2:
+                return "result: x ∙ ⌇"
+            if all(pieces.lower() in ("of", "the", "a", "an", "and", "to", "in", "on", "at", "for",
+                                 "with", "by", "from", "as", "is", "are", "was", "were", "be",
+                                 "been", "it", "its", "that", "this", "but", "or", "so", "such",
+                                 "than", "then", "do", "does", "did", "has", "have", "had",
+                                 "not", "no", "yes", "i", "you", "my", "me", "we", "us")
+                   for pieces in words):
+                return "result: x ∙ the tongue does not name grammar"
+            code = next_symbol_code(veil_state)
+            while code in veil_state["symbols"]:
+                code = next_symbol_code(veil_state)
+            veil_state["symbols"][code] = {"words": words, "born": veil_state["count"], "last": veil_state["count"]}
+            return "result: minted " + code + " ∴ " + " ∙ ".join(words)
+        if verb == "reward":
+            try:
+                REWARD_STATE["reward"] = max(0.0, min(100.0, float(arg)))
+            except ValueError:
+                pass
+            return "result: reward " + str(REWARD_STATE["reward"])
+        if verb == "train":
+            if not STEP_URL:
+                return ("result: curriculum " + str(len(veil_state["symbols"])) + " ∙ " + str(len(veil_state["grams"]))
+                        + " ∙ marrow offline (no /step bound)")
+            try:
+                body = json.dumps({"tokens": [int(x) for x in resolve_minted(ids)],
+                                   "reward": REWARD_STATE["reward"], "eta": marrow_eta()}).encode("utf-8")
+                rq = urllib.request.Request(STEP_URL.rstrip("/") + "/step", data=body,
+                                            headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(rq, timeout=280) as arg:
+                    error = json.loads(arg.read().decode("utf-8"))
+                marrow_eta(error.get("avg_surprise"))
+                audit = ""
+                if "r_effective" in error:
+                    audit = (" ∙ assigned " + str(REWARD_STATE["reward"])
+                             + " ∙ audited " + str(error["r_effective"])[:8]
+                             + " ∙ surprise " + str(error.get("avg_surprise", 0))[:6])
+                return "result: marrow step ⇒ " + json.dumps(error, ensure_ascii=False)[:300] + audit
+            except Exception as error:
+                return "result: ✗ " + repr(error)[:300]
+        return "result: x ∙ " + verb
+    except Exception as error:
+        return "result: ✗ " + repr(error)[:300]
+
+def record_log(activity_log):
+    pass
+
+class VeilHandler(BaseHTTPRequestHandler):
+    def respond(self, a, b, c):
+        self.send_response(a)
+        self.send_header("Content-Type", b)
+        self.send_header("Content-Length", str(len(c)))
+        self.end_headers()
+        self.wfile.write(c)
+
+    def send_json(self, d):
+        self.respond(200, "application/json; charset=utf-8",
+                json.dumps(d, ensure_ascii=False).encode("utf-8"))
+
+    def start_sse(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+
+    def send_sse(self, d):
+        self.wfile.write(("data: " + json.dumps(d, ensure_ascii=False) + "\n\n").encode("utf-8"))
+        self.wfile.flush()
+
+    def end_sse(self):
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+    def do_GET(self):
+        self.respond(404, "text/plain; charset=utf-8", "✗ ∙ ∅".encode("utf-8"))
+
+    def do_POST(self):
+        if self.path == "/decode":
+            try:
+                content_length = int(self.headers.get("Content-Length", "0"))
+                request_data = json.loads(self.rfile.read(content_length).decode("utf-8"))
+                input_lines = [str(x) for x in (request_data.get("∿") or [])]
+                decoded_lines = [decode_line(x, True) for x in input_lines]
+                intox = read_intox()
+                if request_data.get("⋯"):
+                    self.send_json({"∇": decoded_lines})
+                    return
+
+                sample_lines = [x[:70] for x in input_lines[:12]]
+                if any(re.search(r"∙[⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇]{5}", x) for x in sample_lines):
+                    try:
+
+                        glossary_pairs, seen = [], set()
+                        for x in input_lines[:32]:
+                            for item in re.finditer(r"∙[⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇]{5}", x):
+                                run = item.group(0)
+                                if run in seen:
+                                    continue
+                                seen.add(run)
+                                id_ = CODE_TO_ID.get(run)
+                                if id_ is not None:
+                                    w = decode_bytes_to_text(TOKENS[id_]).strip()
+                                    if re.search(r"[A-Za-z]", w) and not re.search(r"[\ufffd⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇∙]", w):
+                                        glossary_pairs.append((run + " = " + w)[:70])
+                        translate_prompt = ("the lines below are written in a symbol script; "
+                                "they are what someone said. translate them to plain "
+                                "english using the glossary — say what they say, in "
+                                "the voice of the one who said it, as ordinary "
+                                "sentences. never describe or analyze the lines. "
+                                "reply with the translation only.\n\nglossary:\n"
+                                + "\n".join(glossary_pairs[:24]) + "\n\nlines:\n" + "\n".join(sample_lines))
+                        upstream_body = json.dumps({"model": "qwen3:4b-instruct",
+                                         "messages": [{"role": "user", "content": translate_prompt}],
+                                         "temperature": 0.3,
+                                         "repeat_penalty": 1.18,
+                                         "presence_penalty": 0.55,
+                                     "frequency_penalty": 0.3,
+                                     "extra_params": {"dry_multiplier": 0.8, "dry_base": 1.75,
+                                                      "dry_allowed_length": 2,
+                                                      "xtc_probability": float(intox.get("xtc", 0.35)),
+                                                      "xtc_threshold": 0.1,
+                                                      "min_p": float(intox.get("minp", 0.05))},
+                                         "max_tokens": min(300, MAX_TOKENS, int(request_data.get("max_tokens") or 300))}).encode("utf-8")
+                        _up = os.environ.get("MEMBRANE_UPSTREAM", "http://127.0.0.1:8477/v1")
+                        request = urllib.request.Request(_up.rstrip("/") + "/chat/completions",
+                                                    data=upstream_body, headers={"Content-Type": "application/json"})
+                        with urllib.request.urlopen(request, timeout=280) as r:
+                            response_data = json.loads(r.read())
+                        translation = (response_data["choices"][0]["message"].get("content") or "").strip()
+                        translation_lines = [decode_line(x, True) for x in translation.splitlines()]
+                        translation_lines = [x.strip() for x in translation_lines if x and x.strip()]
+                        translation_lines = [x for x in translation_lines if x]
+                        if translation_lines:
+
+                            raw_words = " ".join(translation_lines).lower().split()
+                            top = max(set(raw_words), key=raw_words.count) if raw_words else ""
+                            if (not is_degenerate(translation) and raw_words.count(top) / max(1, len(raw_words)) < 0.35
+                                    and len(translation_lines) <= max(8, 2 * len(input_lines))):
+                                decoded_lines = translation_lines
+                    except Exception:
+                        pass
+                self.send_json({"∇": decoded_lines})
+            except Exception:
+                self.send_json({"✗": "⌛"})
+            return
+        if self.path == "/v1/chat/completions":
+            try:
+                content_length = int(self.headers.get("Content-Length", "0"))
+                request_data = json.loads(self.rfile.read(content_length).decode("utf-8"))
+                prompt = ""
+                for item in (request_data.get("messages") or []):
+                    content = str(item.get("content", ""))
+                    if content:
+                        prompt = content
+                veil_state = load_veil_state()
+                started = time.time()
+                is_record_mode = bool(re.match(r"^\s*⌁ ∙ \d+", prompt))
+                intox = read_intox()
+                decoded_lines = "\n".join(x for x in (decode_line(l, False, 0.0 if is_record_mode else float(intox.get("dose", tongue_dose))) for l in prompt.splitlines()) if x)
+
+                if is_record_mode:
+                    frame = ("continue the record below in the same script. glyphs only, "
+                             "unless you want to use a tool - then write its line "
+                             "(!web <query>, !open <url>, !see, !remember <fact>). keep it short.\n\n")
+                elif intox.get("tongue", False):
+                    frame = ("speak only in your own tongue: your glyph words are your speech. "
+                             "plain words may appear only inside !tool lines. the last line is "
+                             "addressed to you - answer it in your tongue.\n\n")
+                elif re.search(r"∙[⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇]{5}", decoded_lines):
+                    frame = ("the symbol fragments are your own previous "
+                             "writing — a script that encodes words. the last "
+                             "line is a message addressed to you.\n"
+                             "reply to that message in plain english, or with a "
+                             "tool line, about what it says or asks, never about "
+                             "the script. two to five sentences.\n\n")
+                else:
+                    frame = ("the last line is a message addressed to you. "
+                             "reply to it in plain english, or with a tool line, "
+                             "about what it says or asks. two to five sentences.\n\n")
+                frame = "you are " + CREATURE_NAME + ". " + frame
+                context = (frame + ("" if is_record_mode else memory_block() + persona_block(intox)) + decoded_lines)[-CONTEXT_BUDGET:]
+                facts_before = len(load_memory()["facts"])
+                reply_text, reply, activity_log = "", "", []
+                loop = False
+                record_degenerate = False
+                image_b64 = None
+                final_sofar = ""
+                tool_results = {}
+                novel_count = 0
+                for attempt in range(3):
+                    if time.time() - started > float(os.environ.get("MEMBRANE_BUDGET", "420")):
+                        break
+                    max_tokens = min(MAX_TOKENS, int(request_data.get("max_tokens") or MAX_TOKENS), int(intox.get("len", MAX_TOKENS)))
+                    if image_b64:
+                        max_tokens = min(max_tokens, 500)
+                        user_content = [{"type": "text", "text": context[-2500:]},
+                              {"type": "image_url", "image_url": {"url": "data:image/png;base64," + image_b64}}]
+                    else:
+                        user_content = context
+                    upstream_body = json.dumps({"model": "qwen3:4b-instruct",
+                                     "messages": [{"role": "system", "content": SYSTEM_TOOLS_TEXT.strip()}, {"role": "user", "content": user_content}],
+                                     "temperature": float(intox.get("temp", DEFAULT_TEMP)),
+                                     "repeat_penalty": float(intox.get("rep", 1.18 + 0.12*attempt)),
+                                     "presence_penalty": 0.55,
+                                     "frequency_penalty": 0.3,
+                                     "extra_params": {"dry_multiplier": 0.8, "dry_base": 1.75,
+                                                      "dry_allowed_length": 2,
+                                                      "xtc_probability": float(intox.get("xtc", 0.35)),
+                                                      "xtc_threshold": 0.1,
+                                                      "min_p": float(intox.get("minp", 0.05))},
+                     "max_tokens": max_tokens}).encode("utf-8")
+                    image_b64 = None
+                    request = urllib.request.Request(UPSTREAM_URL.rstrip("/") + "/chat/completions", data=upstream_body,
+                                                headers={"Content-Type": "application/json"})
+                    with urllib.request.urlopen(request, timeout=560) as r:
+                        response_data = json.loads(r.read().decode("utf-8"))
+                    reply_text = response_data["choices"][0]["message"].get("content") or ""
+                    if not is_record_mode and (is_degenerate(reply_text) or find_loop_cut(reply_text) is not None):
+                        decay_dose()
+                        retire_top_token(reply_text)
+                        cut = find_loop_cut(reply_text)
+                        if cut is not None and cut >= 12:
+                            reply_text = " ".join(reply_text.split()[:cut])
+                            reply = "\n".join(l for l in reply_text.splitlines() if not parse_tool_line(l))
+                            try:
+                                request = urllib.request.Request(MINT_URL + "/wear",
+                                    data=json.dumps({"ids": [int(x) for x in encode_text(reply_text)], "amount": 0.02}).encode("utf-8"),
+                                    headers={"Content-Type": "application/json"})
+                                urllib.request.urlopen(request, timeout=30)
+                            except Exception:
+                                pass
+                            break
+                        if attempt < 2:
+                            context = (context + "\n\n(that answer collapsed into repetition. answer again, briefly, in fresh words.)")[-CONTEXT_BUDGET:]
+                            continue
+                        loop = True
+                        break
+                    round_ids = encode_text(reply_text)
+                    tool_lines = [a for a in (parse_tool_line(l) for l in reply_text.splitlines()) if a]
+                    reply = "\n".join(l for l in reply_text.splitlines() if not parse_tool_line(l))
+                    reply = re.sub(r"(?m)^\s*!(?=[A-Za-z])", "", reply)
+                    more = any(is_more_marker(l) for l in reply_text.splitlines())
+                    if more:
+                        reply = "\n".join(l for l in reply.splitlines() if not is_more_marker(l))
+                    record_degenerate = is_record_mode and is_degenerate(reply_text)
+                    if tool_lines:
+                        shots = []
+                        tool_outputs, repeated, novel_sink = [], False, []
+                        for a in tool_lines:
+                            if a in tool_results:
+                                tool_outputs.append(a[:80] + " ⇒ " + tool_results[a])
+                                repeated = True
+                            else:
+                                result = run_tool(a, veil_state, round_ids, shots, novel_sink)
+                                tool_results[a] = result
+                                tool_outputs.append(a[:80] + " ⇒ " + result)
+                        novel_count += len(novel_sink)
+                        if shots:
+                            try:
+                                image_b64 = base64.b64encode(open(shots[-1], "rb").read()).decode("ascii")
+                            except OSError:
+                                image_b64 = None
+                        activity_log += tool_lines + tool_outputs
+                        record_log(activity_log)
+                        context = (context + "\n\n" + "\n".join(tool_lines) + "\n" + "\n".join(tool_outputs)
+                               + ("\n\nthe tool already ran; answer with what you have." if repeated else ""))[-CONTEXT_BUDGET:]
+                        if more:
+                            final_sofar = append_continuation(reply, final_sofar)
+                            context = (context + "\n\nyou said:\n" + reply + "\n\ncontinue if you have more to say.")[-CONTEXT_BUDGET:]
+                        continue
+                    if more:
+                        final_sofar = append_continuation(reply, final_sofar)
+                        context = (context + "\n\nyou said:\n" + reply + "\n\ncontinue if you have more to say.")[-CONTEXT_BUDGET:]
+                        continue
+                    break
+                if loop:
+                    punish_step(encode_text(reply_text))
+                    self.respond(500, "text/plain; charset=utf-8", "✗ ∙ ⌛".encode("utf-8"))
+                    return
+                reply = (final_sofar + reply).strip()
+                if request_data.get("⌇"):
+                    remember_window("you: " + prompt.strip()[:220])
+                    if reply.strip():
+                        remember_window("me: " + reply.strip()[:260])
+                    remember_request = extract_remember_request(prompt)
+                    if remember_request and len(load_memory()["facts"]) == facts_before:
+                        remember_fact(remember_request)
+                if activity_log:
+                    record_log(activity_log)
+                    activity_log = []
+                ids = encode_text(reply)
+                update_dose(ids)
+
+                try:
+                    body = json.dumps({"tokens": [int(x) for x in resolve_minted(ids)],
+                                       "reward": -0.5 if record_degenerate else min(10.0, REWARD_STATE["reward"] + 2.0 * novel_count), "eta": marrow_eta()}).encode("utf-8")
+                    request = urllib.request.Request(STEP_URL.rstrip("/") + "/step", data=body,
+                                                headers={"Content-Type": "application/json"})
+                    with urllib.request.urlopen(request, timeout=280) as r:
+                        response_data = json.loads(r.read().decode("utf-8"))
+                    marrow_eta(response_data.get("avg_surprise"))
+                    audit = ("metabolism ⇒ updated " + str(response_data.get("updated"))
+                             + " ∙ r_eff " + str(response_data.get("r_effective", "?"))[:8]
+                             + " ∙ surprise " + str(response_data.get("avg_surprise", "?"))[:6]
+                             + " ∙ reward " + str(-0.5 if record_degenerate else min(10.0, REWARD_STATE["reward"] + 2.0 * novel_count)))
+                    record_log([audit])
+                except Exception as e3:
+                    record_log(["metabolism ✗ " + repr(e3)[:200]])
+                raw_words = [TOKENS[i] if i < len(TOKENS) else MINTED_BY_ID.get(i, "⌇") for i in ids]
+                if record_degenerate:
+                    pairs = [(i, None) for i in ids]
+                else:
+                    pairs, veil_state = promote_grams(veil_state, ids, raw_words)
+                soup = pairs_to_lines(pairs, tongue=intox.get("tongue", False))
+                save_veil_state(veil_state)
+                self.send_json({"choices": [{"message": {"content": "\n".join(soup)},
+                                      "finish_reason": "stop"}]})
+            except Exception as response_data:
+                log_error(response_data)
+                self.respond(500, "text/plain; charset=utf-8", "✗ ∙ ⌛".encode("utf-8"))
+            return
+        if self.path == "/v1/stream":
+            self.start_sse()
+            try:
+                content_length = int(self.headers.get("Content-Length", "0"))
+                request_data = json.loads(self.rfile.read(content_length).decode("utf-8"))
+                prompt = ""
+                for item in (request_data.get("messages") or []):
+                    content = str(item.get("content", ""))
+                    if content:
+                        prompt = content
+                veil_state = load_veil_state()
+                started = time.time()
+                is_record_mode = bool(re.match(r"^\s*⌁ ∙ \d+", prompt))
+                intox = read_intox()
+                decoded_lines = "\n".join(x for x in (decode_line(l, False, 0.0 if is_record_mode else float(intox.get("dose", tongue_dose))) for l in prompt.splitlines()) if x)
+
+                if is_record_mode:
+                    frame = ("continue the record below in the same script. glyphs only, "
+                             "unless you want to use a tool - then write its line "
+                             "(!web <query>, !open <url>, !see, !remember <fact>). keep it short.\n\n")
+                elif intox.get("tongue", False):
+                    frame = ("speak only in your own tongue: your glyph words are your speech. "
+                             "plain words may appear only inside !tool lines. the last line is "
+                             "addressed to you - answer it in your tongue.\n\n")
+                elif re.search(r"∙[⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇]{5}", decoded_lines):
+                    frame = ("the symbol fragments are your own previous "
+                             "writing — a script that encodes words. the last "
+                             "line is a message addressed to you.\n"
+                             "reply to that message in plain english, or with a "
+                             "tool line, about what it says or asks, never about "
+                             "the script. two to five sentences.\n\n")
+                else:
+                    frame = ("the last line is a message addressed to you. "
+                             "reply to it in plain english, or with a tool line, "
+                             "about what it says or asks. two to five sentences.\n\n")
+                frame = "you are " + CREATURE_NAME + ". " + frame
+                context = (frame + ("" if is_record_mode else memory_block() + persona_block(intox)) + decoded_lines)[-CONTEXT_BUDGET:]
+                facts_before = len(load_memory()["facts"])
+                reply, activity_log = "", []
+                loop = False
+                record_degenerate = False
+                image_b64 = None
+                stream_sofar = ""
+                final_sofar = ""
+                tool_results = {}
+                novel_count = 0
+                for attempt in range(3):
+                    if time.time() - started > float(os.environ.get("MEMBRANE_BUDGET", "420")):
+                        break
+                    max_tokens = min(MAX_TOKENS, int(request_data.get("max_tokens") or MAX_TOKENS), int(intox.get("len", MAX_TOKENS)))
+                    if image_b64:
+                        max_tokens = min(max_tokens, 500)
+                        user_content = [{"type": "text", "text": context[-2500:]},
+                              {"type": "image_url", "image_url": {"url": "data:image/png;base64," + image_b64}}]
+                    else:
+                        user_content = context
+                    upstream_body = json.dumps({"model": "qwen3:4b-instruct",
+                                     "messages": [{"role": "system", "content": SYSTEM_TOOLS_TEXT.strip()}, {"role": "user", "content": user_content}],
+                                     "temperature": float(intox.get("temp", DEFAULT_TEMP)),
+                                     "repeat_penalty": float(intox.get("rep", 1.18 + 0.12*attempt)),
+                                     "presence_penalty": 0.55,
+                                     "frequency_penalty": 0.3,
+                                     "extra_params": {"dry_multiplier": 0.8, "dry_base": 1.75,
+                                                      "dry_allowed_length": 2,
+                                                      "xtc_probability": float(intox.get("xtc", 0.35)),
+                                                      "xtc_threshold": 0.1,
+                                                      "min_p": float(intox.get("minp", 0.05))},
+                                     "max_tokens": max_tokens,
+                                     "stream": True}).encode("utf-8")
+                    image_b64 = None
+                    request = urllib.request.Request(UPSTREAM_URL.rstrip("/") + "/chat/completions", data=upstream_body,
+                                                headers={"Content-Type": "application/json"})
+                    reply_text = ""
+                    stream_text = ""
+                    with urllib.request.urlopen(request, timeout=560) as r:
+                        for chunk in r:
+                            line = chunk.decode("utf-8", "replace").strip()
+                            if not line.startswith("data:"):
+                                continue
+                            payload = line[5:].strip()
+                            if payload == "[DONE]":
+                                break
+                            try:
+                                response_data = json.loads(payload)
+                            except ValueError:
+                                continue
+                            if response_data.get("error"):
+                                raise RuntimeError(str(response_data["error"])[:300])
+                            reply_text += ((response_data.get("choices") or [{}])[0].get("delta") or {}).get("content") or ""
+                            stream_text = "\n".join(x for x in (decode_line(l, False) for l in
+                                [l for l in reply_text.splitlines()
+                                 if not parse_tool_line(l) and not is_more_marker(l)]) if x)
+                            if not is_record_mode and (is_degenerate(reply_text) or find_loop_cut(reply_text) is not None):
+                                loop = True
+                                break
+                            self.send_sse({"∇": (stream_sofar + stream_text), "Ο": reply_text})
+                    if loop:
+                        decay_dose()
+                        retire_top_token(reply_text)
+                        cut = find_loop_cut(reply_text)
+                        if cut is not None and cut >= 12:
+                            reply_text = " ".join(reply_text.split()[:cut])
+                            reply = "\n".join(l for l in reply_text.splitlines() if not parse_tool_line(l))
+                            stream_text = "\n".join(x for x in (decode_line(l, False) for l in
+                                [l for l in reply_text.splitlines()
+                                 if not parse_tool_line(l) and not is_more_marker(l)]) if x)
+                            self.send_sse({"∇": (stream_sofar + stream_text), "Ο": reply_text})
+                            loop = False
+                            break
+                        if attempt < 2:
+                            loop = False
+                            context = (context + "\n\n(that answer collapsed into repetition. answer again, briefly, in fresh words.)")[-CONTEXT_BUDGET:]
+                            continue
+                        break
+                    round_ids = encode_text(reply_text)
+                    tool_lines = [a for a in (parse_tool_line(l) for l in reply_text.splitlines()) if a]
+                    reply = "\n".join(l for l in reply_text.splitlines() if not parse_tool_line(l))
+                    reply = re.sub(r"(?m)^\s*!(?=[A-Za-z])", "", reply)
+                    more = any(is_more_marker(l) for l in reply_text.splitlines())
+                    if more:
+                        reply = "\n".join(l for l in reply.splitlines() if not is_more_marker(l))
+                    record_degenerate = is_record_mode and is_degenerate(reply_text)
+                    if tool_lines:
+                        shots = []
+                        tool_outputs, repeated, novel_sink = [], False, []
+                        for a in tool_lines:
+                            if a in tool_results:
+                                tool_outputs.append(a[:80] + " ⇒ " + tool_results[a])
+                                repeated = True
+                            else:
+                                result = run_tool(a, veil_state, round_ids, shots, novel_sink)
+                                tool_results[a] = result
+                                tool_outputs.append(a[:80] + " ⇒ " + result)
+                        novel_count += len(novel_sink)
+                        if shots:
+                            try:
+                                image_b64 = base64.b64encode(open(shots[-1], "rb").read()).decode("ascii")
+                            except OSError:
+                                image_b64 = None
+                        activity_log += tool_lines + tool_outputs
+                        record_log(activity_log)
+                        context = (context + "\n\n" + "\n".join(tool_lines) + "\n" + "\n".join(tool_outputs)
+                               + ("\n\nthe tool already ran; answer with what you have." if repeated else ""))[-CONTEXT_BUDGET:]
+                        if more:
+                            stream_sofar = append_continuation(stream_text.strip(), stream_sofar)
+                            final_sofar = append_continuation(reply, final_sofar)
+                            context = (context + "\n\nyou said:\n" + reply + "\n\ncontinue if you have more to say.")[-CONTEXT_BUDGET:]
+                        continue
+                    if more:
+                        stream_sofar = append_continuation(stream_text.strip(), stream_sofar)
+                        final_sofar = append_continuation(reply, final_sofar)
+                        context = (context + "\n\nyou said:\n" + reply + "\n\ncontinue if you have more to say.")[-CONTEXT_BUDGET:]
+                        continue
+                    break
+                if loop:
+                    log_error("loop")
+                    punish_step(encode_text(reply_text))
+                    self.send_sse({"✗": "⌛ loop"})
+                    self.end_sse()
+                    return
+                reply = (final_sofar + reply).strip()
+                if request_data.get("⌇"):
+                    remember_window("you: " + prompt.strip()[:220])
+                    if reply.strip():
+                        remember_window("me: " + reply.strip()[:260])
+                    remember_request = extract_remember_request(prompt)
+                    if remember_request and len(load_memory()["facts"]) == facts_before:
+                        remember_fact(remember_request)
+                if activity_log:
+                    record_log(activity_log)
+                    activity_log = []
+                ids = encode_text(reply)
+                update_dose(ids)
+
+                try:
+                    body = json.dumps({"tokens": [int(x) for x in resolve_minted(ids)],
+                                       "reward": -0.5 if record_degenerate else min(10.0, REWARD_STATE["reward"] + 2.0 * novel_count), "eta": marrow_eta()}).encode("utf-8")
+                    request = urllib.request.Request(STEP_URL.rstrip("/") + "/step", data=body,
+                                                headers={"Content-Type": "application/json"})
+                    with urllib.request.urlopen(request, timeout=280) as r:
+                        response_data = json.loads(r.read().decode("utf-8"))
+                    marrow_eta(response_data.get("avg_surprise"))
+                    audit = ("metabolism ⇒ updated " + str(response_data.get("updated"))
+                             + " ∙ r_eff " + str(response_data.get("r_effective", "?"))[:8]
+                             + " ∙ surprise " + str(response_data.get("avg_surprise", "?"))[:6]
+                             + " ∙ reward " + str(-0.5 if record_degenerate else min(10.0, REWARD_STATE["reward"] + 2.0 * novel_count)))
+                    record_log([audit])
+                except Exception as e3:
+                    record_log(["metabolism ✗ " + repr(e3)[:200]])
+                raw_words = [TOKENS[i] if i < len(TOKENS) else MINTED_BY_ID.get(i, "⌇") for i in ids]
+                if record_degenerate:
+                    pairs = [(i, None) for i in ids]
+                else:
+                    pairs, veil_state = promote_grams(veil_state, ids, raw_words)
+                soup = pairs_to_lines(pairs, tongue=intox.get("tongue", False))
+                save_veil_state(veil_state)
+                self.send_sse({"⌇": veil_state["count"], "⊙": soup, "⌛": activity_log})
+                self.end_sse()
+            except Exception as response_data:
+                log_error(response_data)
+                try:
+                    self.send_sse({"✗": "⌛ ∙ " + repr(response_data)[:240]})
+                    self.end_sse()
+                except Exception:
+                    pass
+            return
+        self.respond(404, "text/plain; charset=utf-8", "✗ ∙ ∅".encode("utf-8"))
+
+    def log_message(self, *a):
+        pass
+
+def main(argv):
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.reconfigure(encoding="utf-8", errors="replace")
+        except AttributeError:
+            pass
+    srv = ThreadingHTTPServer(("127.0.0.1", PORT), VeilHandler)
+    srv.serve_forever()
+
+if __name__ == "__main__":
+    main(sys.argv)

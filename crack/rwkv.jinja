@@ -1,0 +1,7 @@
+{% for m in messages %}{% if m.role == 'system' %}{{ m.content }}
+
+{% elif m.role == 'user' %}User: {{ m.content }}
+
+{% elif m.role == 'assistant' %}Assistant: {{ m.content }}
+
+{% endif %}{% endfor %}Assistant:

@@ -1,0 +1,36 @@
+import hashlib, json, os, urllib.request
+
+α = os.path.dirname(os.path.abspath(__file__))
+Β = os.environ.get("MEMBRANE_VESSEL", "http://127.0.0.1:8477").rstrip("/")
+Γ = "⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇"
+words = [w.strip() for w in open(os.path.join(α, "roots"), encoding="utf-8") if w.strip()][:500]
+
+def Π(url, body):
+    rq = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"),
+                                headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(rq, timeout=60) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+def piece(w):
+    h = int.from_bytes(hashlib.sha256(w.encode("utf-8")).digest()[:8], "big")
+    return "".join(Γ[(h >> (3 * i)) % len(Γ)] for i in range(5))
+
+try:
+    n_have = len(Π(Β + "/stars", {"min_sim": -1, "k": 1})["stars"])
+except Exception:
+    n_have = 0
+if n_have >= 480:
+    print("roots: " + str(n_have) + " present")
+else:
+    n = 0
+    for w in words:
+        try:
+            ids = Π(Β + "/tokenize", {"content": " " + w})["tokens"]
+            src = ids[-1:] if ids else []
+            if not src:
+                continue
+            Π(Β + "/mint", {"piece": piece(w), "sources": src})
+            n += 1
+        except Exception:
+            pass
+    print("roots: minted " + str(n) + " of " + str(len(words[:500])))

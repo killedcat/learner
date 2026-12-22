@@ -1,0 +1,214 @@
+
+import json, os, random, re, threading, time
+import urllib.request
+
+REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+FASCINATIONS_PATH = os.path.join(REPO_DIR, "rot", ".fascinations")
+MEMBRANE_URL = os.environ.get("MEMBRANE_MEMBRANE", "http://127.0.0.1:8474")
+HEARTBEAT_SECS = float(os.environ.get("MEMBRANE_HEARTBEAT", "240"))
+RUMINATE_TEMP = float(os.environ.get("MEMBRANE_RUMINATE_TEMP", "1.0"))
+EXPLORE_TEMP = float(os.environ.get("MEMBRANE_EXPLORE_TEMP", "1.18"))
+EXPLORE_PROBABILITY = float(os.environ.get("MEMBRANE_EXPLORE", "0.35"))
+MAX_TRACKED_WORDS = 12                                                                 
+VESSEL_URL = os.environ.get("MEMBRANE_VESSEL", "http://127.0.0.1:8477")
+ECHO_MINT_THRESHOLD = float(os.environ.get("MEMBRANE_ECHO_MINT", "0.10"))
+MOOD_BOOST_TABLE = {"sleepy": 0.2, "scared": 0.1, "neutral": 0.6, "happy": 0.9, "curious": 1.2,
+      "smug": 1.4, "sad": 0.4, "angry": 0.8}
+
+def read_mood():
+    try:
+        with open(os.path.join(REPO_DIR, "rot", ".face"), encoding="utf-8") as f:
+            mood = f.read().strip().lower()
+        if mood in MOOD_BOOST_TABLE:
+            return mood
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+shared_state = {"beats": 0, "born": time.time(), "lines": [], "seeds": [], "last": ""}
+state_lock = threading.Lock()
+
+WORD_RE = re.compile(r"[A-Za-z][A-Za-z']+")
+GLYPH_RE = re.compile(r"⌇[0-9]{3}|⌇.{4}")
+
+def load_state():
+    try:
+        with open(FASCINATIONS_PATH, encoding="utf-8") as f:
+            state = json.load(f)
+        if isinstance(state, dict):
+            state.setdefault("words", {})
+            state.setdefault("symbols", {})
+            state.setdefault("visited", [])
+            state.setdefault("beats", 0)
+            return state
+    except (OSError, ValueError):
+        pass
+    return {"words": {}, "symbols": {}, "visited": [], "beats": 0}
+
+def save_state(state):
+    try:
+        with open(FASCINATIONS_PATH, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False)
+    except OSError:
+        pass
+
+def http_post(url, body):
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=560) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+def track_response(response_text):
+    for word in WORD_RE.findall(response_text.lower()):
+        if len(word) >= 3:
+            state["words"][word] = state["words"].get(word, 0.0) + 1.0
+    for symbol in GLYPH_RE.findall(response_text):
+        symbol = symbol.strip()
+        state["symbols"][symbol] = state["symbols"].get(symbol, 0.0) + 2.0
+    for visited_url in re.findall(r"!web\s+(\S+)", response_text):
+        state["visited"].append(visited_url[:120])
+        del state["visited"][:-24]
+    for key in list(state["words"]):
+        state["words"][key] *= 0.98
+        if state["words"][key] < 0.2:
+            del state["words"][key]
+    for key in list(state["symbols"]):
+        state["symbols"][key] *= 0.98
+        if state["symbols"][key] < 0.2:
+            del state["symbols"][key]
+    top_words = sorted(state["words"].items(), key=lambda x: -x[1])[:MAX_TRACKED_WORDS]
+    top_symbols = sorted(state["symbols"].items(), key=lambda x: -x[1])[:MAX_TRACKED_WORDS // 2]
+    state["words"] = {word.strip(): v for word, v in top_words if word.strip()}
+    state["symbols"] = dict(top_symbols)
+
+def pick_seeds():
+    explore = random.random() < EXPLORE_PROBABILITY
+    seeds = []
+    if state["words"] and not explore:
+        top = sorted(state["words"].items(), key=lambda x: -x[1])[:3]
+        seeds = [random.choice(top)[0]]
+    elif state["symbols"]:
+        pool = sorted(state["symbols"].items(), key=lambda x: -x[1])[:3]
+        symbol = random.choice(pool)[0]
+        try:
+            resp = http_post(MEMBRANE_URL + "/decode", {"∿": [symbol]})
+            decoded = (resp.get("∇") or [""])[0]
+            decoded = re.sub(r"^[⟦⟧ ]+|[⟦⟧]+$", "", decoded)
+            seeds = [word for word in decoded.split("∙") if word.strip() and word.strip() != symbol][:2]
+        except Exception:
+            seeds = []
+    if not seeds:
+        seeds = [random.choice(["∅", "⌁", "⌛"])]
+    if explore:
+        seeds.append(random.choice(["∅", "⁂", "⋯"]))
+    return seeds, explore
+
+def find_echo(seeds):
+    try:
+        ta = http_post(VESSEL_URL + "/tokenize", {"content": " the " + seeds[0]})["tokens"][-1]
+        other = seeds[1] if len(seeds) > 1 else random.choice(
+            sorted(state["words"]) or ["time"])
+        tb = http_post(VESSEL_URL + "/tokenize", {"content": " the " + other})["tokens"][-1]
+        if ta == tb:
+            return None
+        cands = []
+        for word in (sorted(state["words"], key=state["words"].get, reverse=True)[:12]
+                  + sorted(state["symbols"])[:4]):
+            try:
+                cands.append(http_post(VESSEL_URL + "/tokenize", {"content": " the " + word})["tokens"][-1])
+            except Exception:
+                pass
+        seen, unique_candidates = set(), []
+        for token in cands:
+            if token not in (ta, tb) and token not in seen:
+                seen.add(token)
+                unique_candidates.append(token)
+        request = {"a": ta, "b": tb, "cands": unique_candidates, "topk": 4}
+        resp = http_post(VESSEL_URL + "/echo", request)
+        echoes = resp.get("echoes") or []
+        return (ta, tb, echoes[:2]) if echoes else None
+    except Exception:
+        return None
+
+def mint_from_echo(echo):
+    ta, tb, echoes = echo
+    for entry in echoes:
+        if entry.get("score", 0) >= ECHO_MINT_THRESHOLD and len(entry.get("xp", "")) > 1:
+            try:
+                piece = "∙" + "".join(random.choice("⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇") for _ in range(5))
+                resp = http_post(VESSEL_URL + "/mint", {"piece": piece, "sources": [ta, tb, entry["c"], entry["x"]]})
+                return f"{resp['id']}", entry
+            except Exception:
+                break
+    return None, None
+
+def dream(beats, seeds, explore, echo_lines):
+    temperature = EXPLORE_TEMP if explore else RUMINATE_TEMP
+    lines = [
+        "⌁ ∙ " + str(beats),
+        "!run !read !write !fetch !web !open !see !mint !reward !train !remember",
+    ]
+    lines += echo_lines
+    lines.append("topic ∙ " + " ∙ ".join(seeds))
+    prompt = "\n".join(lines)
+    try:
+        boost_value = float(os.environ.get("MEMBRANE_DREAM_BOOST", "0.6"))
+    except ValueError:
+        boost_value = 0.6
+    mood = read_mood()
+    if mood is not None:
+        boost_value = max(0.0, min(2.0, MOOD_BOOST_TABLE[mood]))
+    try:
+        http_post(VESSEL_URL + "/dream", {"boost": boost_value})
+    except Exception:
+        pass
+    resp = http_post(MEMBRANE_URL + "/v1/chat/completions",
+           {"model": "qwen3", "temperature": temperature,
+            "max_tokens": int(os.environ.get("MEMBRANE_RUMINATE_TOKENS", "256")),
+            "messages": [{"role": "user", "content": prompt}]})
+    try:
+        http_post(VESSEL_URL + "/dream", {"boost": 0.0})
+    except Exception:
+        pass
+    return resp["choices"][0]["message"].get("content") or ""
+
+def beat():
+    global state
+    state = load_state()
+    seeds, explore = pick_seeds()
+    echo = find_echo(seeds)
+    echo_lines, minted = [], None
+    if echo:
+        ta, tb, echoes = echo
+        for entry in echoes:
+            echo_lines.append("echo ∙ " + str(entry.get("cp", "")) + " ∙ " + str(entry.get("xp", ""))
+                              + " ∙ " + f"{entry.get('score', 0):.2f}")
+        minted, mint_source = mint_from_echo(echo)
+        if minted:
+            echo_lines.append("born ∙ " + minted + " ∴ " + str(mint_source.get("cp", ""))
+                              + " ∙ " + str(mint_source.get("xp", "")))
+    response_text = dream(state["beats"] + 1, seeds, explore, echo_lines)
+    track_response(response_text)
+    if minted:
+        state["symbols"]["⌇" + minted.zfill(3)[-3:]] = state["symbols"].get("⌇" + minted.zfill(3)[-3:], 0.0) + 4.0
+    state["beats"] += 1
+    save_state(state)
+    with state_lock:
+        shared_state["beats"] = state["beats"]
+        shared_state["seeds"] = seeds
+        shared_state["last"] = response_text[:400]
+        shared_state["lines"] = (shared_state["lines"] + [time.strftime("%H:%M:%S") + " ∙ " +
+                      " ∙ ".join(seeds) + (" ∙ ⌛" if explore else "")
+                     ])[-60:]
+
+def loop():
+    while True:
+        try:
+            beat()
+        except Exception:
+            pass
+        time.sleep(HEARTBEAT_SECS)
+
+if __name__ == "__main__":
+    state = load_state()
+    loop()

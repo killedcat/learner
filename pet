@@ -1,0 +1,1050 @@
+
+import importlib.util, json, math, os, queue, random, re, shutil, socket, subprocess, sys, threading, time, tkinter as tk, tkinter.messagebox, tkinter.simpledialog, urllib.request, webbrowser
+from importlib.machinery import SourceFileLoader
+
+import ctypes
+_kernel32 = ctypes.windll.kernel32
+_kernel32.CreateMutexW(None, False, "glimbo_pet")
+if ctypes.GetLastError() == 183:
+    raise SystemExit
+
+REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+VITALS_PATH = os.path.join(REPO_DIR, "rot", ".pet")
+MEMBRANE_URL = os.environ.get("MEMBRANE_MEMBRANE", "http://127.0.0.1:8474").rstrip("/")
+GLASS_URL = os.environ.get("MEMBRANE_GLASS", "http://127.0.0.1:8476").rstrip("/")
+COLOR_TRANSPARENT = "#010203"
+COLOR_FOREGROUND = "#e7c46a"
+COLOR_PANEL = "#131019"
+COLOR_INK = "#1b1522"
+COLOR_OUTLINE = "#6b5426"
+FONT_LARGE = ("Segoe UI Symbol", 16)
+FONT_SMALL = ("Segoe UI Symbol", 10)
+FONT_TINY = ("Segoe UI Symbol", 9)
+FONT_MEDIUM = ("Segoe UI Symbol", 11)
+PET_WIDTH = 400
+PET_HEIGHT = 320
+VESSEL_EXE = os.environ.get("MEMBRANE_SERVER") or os.path.join(REPO_DIR, "marrow", "build", "bin", "llama-server.exe")
+MODEL_PATH = os.environ.get("MEMBRANE_MODEL") or os.path.join(REPO_DIR, "crack", "models", "Qwen3-30B-A3B-Instruct-Q4_K_M.gguf")
+MMPROJ_PATH = os.environ.get("MEMBRANE_MMPROJ", "")
+SERVICES = {}
+SERVICES_LOCK = threading.Lock()
+CREATE_NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+MOODS = ("neutral", "happy", "sad", "angry", "curious", "smug", "scared", "sleepy")
+TEMPLATE_PATH = os.environ.get("MEMBRANE_TEMPLATE") or (
+    os.path.join(REPO_DIR, "crack", "rwkv.jinja") if "rwkv" in os.path.basename(MODEL_PATH).lower() else "")
+VESSEL_URL = os.environ.get("MEMBRANE_VESSEL", "http://127.0.0.1:8477").rstrip("/")
+SLEEP_INTERVAL = float(os.environ.get("MEMBRANE_SLEEP", "2700"))
+SOLILOQUY_INTERVAL = float(os.environ.get("MEMBRANE_SOLILOQUY", "3600"))
+CONTEXT_SIZE = int(os.environ.get("MEMBRANE_CTX", "8192"))
+SUBSTANCES = {
+    "warm":      {"temp": 1.3, "dose": 0.55},
+    "flat":      {"temp": 0.75, "minp": 0.2},
+    "noisy":     {"temp": 1.5, "xtc": 0.8},
+    "brief":     {"temp": 0.8, "len": 220},
+    "nonrepeat": {"rep": 1.45},
+    "focused":   {"temp": 0.35, "minp": 0.02},
+"tongue":    {"tongue": True, "temp": 1.0},
+}
+
+os.environ.setdefault("DREAM_ROOT", REPO_DIR)
+os.environ.setdefault("DREAM_ENDPOINT", MEMBRANE_URL + "/v1")
+os.environ.setdefault("DREAM_MODEL", "qwen3:4b")
+os.environ.setdefault("DREAM_MAX_TOKENS", "4000")
+dream_loader = SourceFileLoader("dream", os.path.join(REPO_DIR, "dream"))
+dream_spec = importlib.util.spec_from_loader("dream", dream_loader)
+dream_module = importlib.util.module_from_spec(dream_spec)
+dream_loader.exec_module(dream_module)
+ruminate_loader = SourceFileLoader("ruminate", os.path.join(REPO_DIR, "ruminate"))
+ruminate_spec = importlib.util.spec_from_loader("ruminate", ruminate_loader)
+ruminate_module = importlib.util.module_from_spec(ruminate_spec)
+ruminate_loader.exec_module(ruminate_module)
+
+def port_open(port):
+    s = socket.socket()
+    s.settimeout(0.4)
+    try:
+        s.connect(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+def ensure_services():
+    with SERVICES_LOCK:
+        for name in list(SERVICES):
+            if SERVICES[name].poll() is not None:
+                del SERVICES[name]
+        if not port_open(8477) and "vessel" not in SERVICES:
+            cmd = [VESSEL_EXE, "--host", "127.0.0.1", "--port", "8477", "-m", MODEL_PATH,
+                 "-c", str(CONTEXT_SIZE), "-t", "8", "--no-warmup"]
+            try:
+                big = os.path.getsize(MODEL_PATH) > 12 * 1024 ** 3
+            except OSError:
+                big = False
+            cmd += ["-dev", "none", "-ngl", "0"] if big else ["-fit", "on"]
+            cmd += os.environ.get("MEMBRANE_ARGS", "").split()
+            if TEMPLATE_PATH:
+                cmd += ["--chat-template-file", TEMPLATE_PATH]
+            if MMPROJ_PATH:
+                cmd += ["--mmproj", MMPROJ_PATH, "--no-mmproj-offload"]
+            try:
+                SERVICES["vessel"] = subprocess.Popen(cmd, creationflags=CREATE_NO_WINDOW_FLAGS)
+            except OSError:
+                pass
+        if not port_open(8474) and "veil" not in SERVICES:
+            env = dict(os.environ)
+            env.update({"MEMBRANE_MODEL": MODEL_PATH,
+                      "MEMBRANE_CTX": str(CONTEXT_SIZE),
+                      "MEMBRANE_UPSTREAM": "http://127.0.0.1:8477/v1",
+                      "MEMBRANE_STEP": "http://127.0.0.1:8477",
+                      "MEMBRANE_MINT": "http://127.0.0.1:8477",
+                      "MEMBRANE_WAKE_RATE": "0.15",
+                      "MEMBRANE_TONGUE_DOSE": "0.30",
+                      "MEMBRANE_MARROW_ETA": "0.02",
+                      "MEMBRANE_HEARTBEAT": "120",
+                      "MEMBRANE_PORT": "8474"})
+            if MMPROJ_PATH:
+                env["MEMBRANE_EYES"] = "1"
+            try:
+                SERVICES["veil"] = subprocess.Popen([sys.executable, "-X", "utf8", os.path.join(REPO_DIR, "veil")],
+                                             env=env, creationflags=CREATE_NO_WINDOW_FLAGS)
+            except OSError:
+                pass
+
+def repetition_ratio(s):
+    cs = re.findall(r"∙[⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇]{5}", str(s))
+    if len(cs) < 8:
+        return 0.0
+    return max(cs.count(x) for x in set(cs)) / len(cs)
+
+def stop_services():
+    with SERVICES_LOCK:
+        procs = list(SERVICES.values())
+        SERVICES.clear()
+    for proc in procs:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    for proc in procs:
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+def annihilate_all():
+    stop_services()
+    time.sleep(1)
+    for name in ("rot", "slop", "cell"):
+        dir_path = os.path.join(REPO_DIR, name)
+        os.makedirs(dir_path, exist_ok=True)
+        for name in os.listdir(dir_path):
+            path = os.path.join(dir_path, name)
+            try:
+                if os.path.isdir(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    os.remove(path)
+            except OSError:
+                pass
+    try:
+        with open(os.path.join(REPO_DIR, "gloss.coins"), "w", encoding="utf-8"):
+            pass
+    except OSError:
+        pass
+    ensure_services()
+
+def load_vitals():
+    try:
+        with open(VITALS_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+def save_vitals(data):
+    try:
+        with open(VITALS_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except OSError:
+        pass
+
+def decode_via_membrane(lines, model=True, cap=None):
+    if not lines:
+        return ""
+    try:
+        payload = {"∿": [str(x) for x in lines]}
+        if not model:
+            payload["⋯"] = True
+        if cap:
+            payload["max_tokens"] = int(cap)
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        request = urllib.request.Request(MEMBRANE_URL + "/decode", data=body,
+                                    headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=120) as r:
+            decoded = json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return ""
+    translations = decoded.get("∇") or []
+    if isinstance(translations, str):
+        translations = [translations]
+    return " ".join(re.sub(r"[⟦⟧]", "", str(x)).strip() for x in translations if str(x).strip())
+
+def dream_turn_worker(out_queue, text):
+    def beam(event):
+        v = event.get("∇")
+        if v is not None and str(v).strip():
+            out_queue.put(("∿", str(v)))
+    try:
+        seed, glyph_lines, actions, weather_lines = dream_module.turn(text, beam)
+        out_queue.put(("⊙", decode_via_membrane(glyph_lines + actions), glyph_lines + actions))
+    except Exception as event:
+        out_queue.put(("✗", repr(event)[:160]))
+
+class Pet:
+    def __init__(self):
+        saved = load_vitals()
+        now = time.time()
+        elapsed = max(0.0, now - float(saved.get("last") or now))
+        self.energy = max(0.0, min(1.0, float(saved.get("energy", 1.0)) - elapsed / 7200.0))
+        self.bond = int(saved.get("bond", 0))
+        self.events = queue.Queue()
+        self.awaiting_dream = False
+        self.tick_count = 0
+        self.anim_time = 0.0
+        self.bubble_until = time.time() + 3
+        self.bubble_text = "∿"
+        self.bubble_glyphs = ""
+        self.resting = self.energy < 0.12
+        self.particles = []
+        self.drag_offset = None
+        self.drag_distance = 0.0
+        self.last_pointer = (0, 0)
+        self.next_muse_time = time.time() + random.uniform(60, 180)
+        self.photo_until = 0.0
+        self.photo_image = None
+        self.face_mtime = 0.0
+        try:
+            self.photo_mtime = max([os.path.getmtime(os.path.join(REPO_DIR, "slop", f))
+                            for f in os.listdir(os.path.join(REPO_DIR, "slop")) if f.endswith(".png")] or [0.0])
+        except OSError:
+            self.photo_mtime = 0.0
+        self.brain = {"next": time.time() + 12, "busy": False, "seeds": [], "last": "",
+                   "heat": 0.0, "feed": [], "beats": int(saved.get("beats", 0)), "muse": False,
+                   "raw": None, "touch": 0.0, "sleeping": False, "sleep_at": time.time() + SLEEP_INTERVAL,
+                   "sleepy": max(0.0, min(1.0, float(saved.get("sleepy", 0.0)))), "ko": False, "lastraw": "",
+                   "solo_at": time.time() + SOLILOQUY_INTERVAL}
+        ensure_services()
+        self.root = tk.Tk()
+        self.root.overrideredirect(True)
+        self.root.attributes("-topmost", True)
+        try:
+            self.root.attributes("-transparentcolor", COLOR_TRANSPARENT)
+        except tk.TclError:
+            pass
+        self.root.configure(bg=COLOR_TRANSPARENT)
+        screen_w, screen_h = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        pos_x, pos_y = saved.get("x"), saved.get("y")
+        if pos_x is None or pos_y is None:
+            pos_x, pos_y = screen_w - PET_WIDTH - 28, screen_h - PET_HEIGHT - 72
+        self.root.geometry(f"{PET_WIDTH}x{PET_HEIGHT}+{int(pos_x)}+{int(pos_y)}")
+        self.canvas = tk.Canvas(self.root, width=PET_WIDTH, height=PET_HEIGHT, bg=COLOR_TRANSPARENT, highlightthickness=0, bd=0)
+        self.canvas.pack()
+        self.canvas.bind("<Button-1>", self.on_press)
+        self.canvas.bind("<B1-Motion>", self.on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self.on_release)
+        self.canvas.bind("<Double-Button-1>", self.open_speak)
+        self.canvas.bind("<Button-3>", self.show_menu)
+        self.root.bind("<Escape>", lambda e: self.hide_input())
+        self.input_frame = tk.Frame(self.canvas, bg=COLOR_PANEL, highlightthickness=1, highlightbackground=COLOR_OUTLINE)
+        self.entry = tk.Entry(self.input_frame, bg=COLOR_PANEL, fg=COLOR_FOREGROUND, insertbackground=COLOR_FOREGROUND, relief="flat", font=FONT_SMALL, width=38)
+        self.entry.pack(padx=6, pady=4)
+        self.entry.bind("<Return>", self.on_submit)
+        self.entry.bind("<Escape>", lambda e: self.hide_input())
+        self.input_window = self.canvas.create_window(PET_WIDTH // 2, 300, window=self.input_frame, state="hidden")
+        self.tick()
+        self.root.mainloop()
+        stop_services()
+
+    def body_color(self):
+        a = (0x8a, 0x7a, 0x55)
+        b = (0xe7, 0xc4, 0x6a)
+        e = self.energy
+        col = [int(a[i] + (b[i] - a[i]) * e) for i in range(3)]
+        try:
+            with open(os.path.join(REPO_DIR, "rot", ".intox"), encoding="utf-8") as f:
+                d = json.load(f)
+            if float(d.get("until", 0)) > time.time():
+                col = [min(255, int(c * 0.6 + 60)) for c in (col[2], col[1], col[0])]
+        except (OSError, ValueError, TypeError):
+            pass
+        return "#%02x%02x%02x" % tuple(col)
+
+    def persist_vitals(self):
+        save_vitals({"x": self.root.winfo_x(), "y": self.root.winfo_y(),
+           "energy": round(self.energy, 4), "bond": self.bond,
+           "beats": self.brain["beats"], "sleepy": round(self.brain["sleepy"], 3), "last": time.time()})
+
+    def on_press(self, e):
+        self.drag_offset = (e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y())
+        self.drag_distance = 0.0
+        self.last_pointer = (e.x_root, e.y_root)
+
+    def on_drag(self, e):
+        if self.drag_offset is None:
+            return
+        self.root.geometry(f"+{e.x_root - self.drag_offset[0]}+{e.y_root - self.drag_offset[1]}")
+        self.drag_distance += abs(e.x_root - self.last_pointer[0]) + abs(e.y_root - self.last_pointer[1])
+        self.last_pointer = (e.x_root, e.y_root)
+
+    def on_release(self, e=None):
+        if self.drag_distance < 6:
+            self.feed()
+        else:
+            self.brain["touch"] = time.time()
+            self.brain["heat"] = min(1.5, self.brain["heat"] + 0.4)
+            self.brain["next"] = min(self.brain["next"], time.time() + 1)
+            self.persist_vitals()
+        self.drag_offset = None
+
+    def open_speak(self, e=None):
+        self.brain["touch"] = time.time()
+        self.canvas.itemconfigure(self.input_window, state="normal")
+        self.root.focus_force()
+        self.entry.focus_set()
+
+    def hide_input(self):
+        self.canvas.itemconfigure(self.input_window, state="hidden")
+        self.entry.delete(0, "end")
+        self.root.focus_set()
+
+    def on_submit(self, e=None):
+        text = self.entry.get().strip()
+        self.entry.delete(0, "end")
+        self.hide_input()
+        if not text:
+            return
+        if self.awaiting_dream:
+            self.bubble_text = "⌛"
+            self.bubble_until = time.time() + 2
+            return
+        self.awaiting_dream = True
+        self.resting = False
+        self.brain["touch"] = time.time()
+        self.bubble_text = "∿"
+        self.brain["think"] = False
+        self.bubble_glyphs = ""
+        self.bubble_until = time.time() + 900
+        self.offer(text)
+        threading.Thread(target=dream_turn_worker, args=(self.events, text), daemon=True).start()
+
+    def show_menu(self, e):
+        menu = tk.Menu(self.root, tearoff=0, bg=COLOR_PANEL, fg=COLOR_FOREGROUND, activebackground="#2a2136",
+                    activeforeground=COLOR_FOREGROUND, font=FONT_SMALL, bd=0)
+        menu.add_command(label="⌛ sleepy ∙ " + str(int(self.brain["sleepy"] * 100)) + "%", state="disabled")
+        moods_menu = tk.Menu(menu, tearoff=0, bg=COLOR_PANEL, fg=COLOR_FOREGROUND, activebackground="#2a2136",
+                     activeforeground=COLOR_FOREGROUND, font=FONT_SMALL, bd=0)
+        current_face = ""
+        try:
+            with open(os.path.join(REPO_DIR, "rot", ".face"), encoding="utf-8") as f:
+                current_face = f.read().strip().lower()
+        except (OSError, ValueError):
+            pass
+        if current_face not in MOODS:
+            current_face = ""
+        for name in MOODS:
+            moods_menu.add_command(label=("∙ " if name == current_face else "") + name,
+                           command=lambda n=name: self.set_face(n))
+        menu.add_cascade(label="∿ moods", menu=moods_menu)
+        menu.add_separator()
+        menu.add_command(label="∿ speak", command=self.open_speak)
+        menu.add_command(label="⁂ feed", command=self.feed)
+        menu.add_command(label="⁂ fascinate", command=self.fascinate)
+        menu.add_command(label="⊙ glass", command=lambda: webbrowser.open(GLASS_URL))
+        menu.add_command(label="⌁ wake" if self.resting else "⌛ rest", command=self.toggle_rest)
+        menu.add_command(label="⌛ knock out", command=self.toggle_knockout)
+        substances_menu = tk.Menu(menu, tearoff=0, bg=COLOR_PANEL, fg=COLOR_FOREGROUND, activebackground="#2a2136",
+                     activeforeground=COLOR_FOREGROUND, font=FONT_SMALL, bd=0)
+        for name in SUBSTANCES:
+            substances_menu.add_command(label=name, command=lambda n=name: self.prescribe(n))
+        menu.add_cascade(label="∿ substances", menu=substances_menu)
+        menu.add_separator()
+        menu.add_command(label="⌇ review", command=self.begin_sleep)
+        menu.add_command(label="✗✗ annihilate", command=self.annihilate_state)
+        menu.add_command(label="✗ quit", command=self.quit_app)
+        menu.bind("<<MenuSelect>>", lambda ev: self.on_menu_hover(menu))
+        try:
+            menu.tk_popup(e.x_root, e.y_root)
+        finally:
+            menu.grab_release()
+
+    def feed(self, e=None):
+        self.energy = min(1.0, self.energy + 0.12)
+        self.bond += 1
+        self.resting = False
+        self.brain["ko"] = False
+        self.brain["touch"] = time.time()
+        self.brain["heat"] = min(1.5, self.brain["heat"] + 0.3)
+        self.brain["next"] = min(self.brain["next"], time.time() + 2)
+        if self.brain["seeds"]:
+            self.offer(" ".join(self.brain["seeds"]))
+        for _ in range(random.randint(1, 3)):
+            self.sparkle()
+        self.persist_vitals()
+
+    def toggle_rest(self):
+        self.resting = not self.resting
+
+    def toggle_knockout(self):
+        self.brain["ko"] = not self.brain.get("ko")
+        self.brain["touch"] = time.time()
+
+    def prescribe(self, name):
+        dose = dict(SUBSTANCES.get(name) or {})
+        dose["name"] = name
+        dose["until"] = time.time() + 180
+        try:
+            with open(os.path.join(REPO_DIR, "rot", ".intox"), "w", encoding="utf-8") as f:
+                json.dump(dose, f)
+        except OSError:
+            pass
+        self.brain["touch"] = time.time()
+        self.bubble_text = "∿ ∙ " + name
+        self.bubble_glyphs = ""
+        self.brain["think"] = True
+        self.bubble_until = time.time() + 5
+
+    def on_menu_hover(self, m):
+        try:
+            i = m.index("active")
+            l = m.entrycget(i, "label") if i is not None else ""
+        except Exception:
+            l = ""
+        self.brain["fear"] = time.time() + 1.2 if str(l).startswith("✗✗") else 0.0
+
+    def annihilate_state(self):
+        if not tk.messagebox.askyesno("✗✗", "⌇ ⌇ ⌇"):
+            return
+        annihilate_all()
+        self.energy = 1.0
+        self.bond = 0
+        for k, v in {"next": time.time() + 12, "busy": False, "seeds": [], "last": "",
+                     "heat": 0.0, "feed": [], "beats": 0, "muse": False, "raw": None,
+                     "touch": 0.0, "sleeping": False, "sleep_at": time.time() + SLEEP_INTERVAL,
+                     "sleepy": 0.0, "ko": False, "lastraw": "",
+                     "solo_at": time.time() + SOLILOQUY_INTERVAL}.items():
+            self.brain[k] = v
+        self.bubble_text = "∅"
+        self.bubble_glyphs = ""
+        self.bubble_until = time.time() + 4
+
+    def quit_app(self):
+        self.persist_vitals()
+        self.root.destroy()
+
+    def sparkle(self):
+        item_id = self.canvas.create_text(200 + random.randint(-46, 46), 196 + random.randint(-24, 12),
+                                text=random.choice(["⁂", "∿", "✓", "⊙"]), fill=COLOR_FOREGROUND,
+                                font=FONT_MEDIUM, tags="fx")
+        self.particles.append([item_id, random.randint(18, 30), random.choice([-1, 0, 1])])
+
+    def animate_particles(self):
+        for particle in list(self.particles):
+            self.canvas.move(particle[0], particle[2] * 0.4, -1.3)
+            particle[1] -= 1
+            if particle[1] <= 0:
+                self.canvas.delete(particle[0])
+                self.particles.remove(particle)
+
+    def drain_queue(self):
+        while True:
+            try:
+                message = self.events.get_nowait()
+            except queue.Empty:
+                return
+            if message[0] == "∿":
+                self.bubble_text = message[1][-640:]
+                self.brain["think"] = False
+                self.bubble_until = max(self.bubble_until, time.time() + 5)
+            elif message[0] == "⊙":
+                self.bubble_text = message[1] or "∅"
+                self.bubble_glyphs = " ".join(message[2])[:160]
+                self.brain["think"] = False
+                self.bubble_until = time.time() + 18
+                self.awaiting_dream = False
+                self.bond += 1
+                self.energy = min(1.0, self.energy + 0.05)
+                self.sparkle()
+                self.persist_vitals()
+            elif message[0] == "✗":
+                self.bubble_text = "✗ ∙ " + message[1]
+                self.brain["think"] = False
+                self.brain["sleepy"] = min(1.0, self.brain["sleepy"] + 0.2)
+                self.bubble_until = time.time() + 8
+                self.awaiting_dream = False
+                try:
+                    with open(os.path.join(REPO_DIR, "rot", ".errors"), "a", encoding="utf-8") as f:
+                        f.write(time.strftime("%H:%M:%S ") + str(message[1])[:300] + "\n")
+                except OSError:
+                    pass
+            elif message[0] == "⋯0":
+                self.brain["raw"] = None
+                if not self.bubble_text and (message[1] or message[2]):
+                    self.bubble_text = "⋯" + (" ∙ " + " ∙ ".join(message[1]) if message[1] else "")
+                    self.bubble_glyphs = message[2].splitlines()[0][:120] if message[2] else ""
+                    self.brain["raw"] = (self.bubble_text, self.bubble_glyphs)
+                    self.brain["think"] = True
+                    self.bubble_until = time.time() + 45
+            elif message[0] == "⋯":
+                self.brain["busy"] = False
+                self.brain["beats"] += 1
+                self.brain["seeds"] = message[1]
+                self.brain["last"] = message[2]
+                self.brain["heat"] = max(0.0, self.brain["heat"] - 0.1)
+                self.brain["sleepy"] = min(1.0, self.brain["sleepy"] + 0.03)
+                repeated = bool(message[2]) and message[2] == self.brain.get("lastraw")
+                self.brain["lastraw"] = message[2]
+                if repeated or repetition_ratio(message[2]) > 0.35:
+                    self.brain["sleepy"] = min(1.0, self.brain["sleepy"] + 0.15)
+                self.brain["next"] = time.time() + 6 + 30 * (1 - min(1.0, self.brain["heat"])) + random.uniform(0, 12)
+                self.flush_feed()
+                if message[1] and random.random() < 0.25:
+                    self.offer(" ".join(message[1]))
+                same = self.brain["raw"] is not None and (self.bubble_text, self.bubble_glyphs) == self.brain["raw"]
+                self.brain["raw"] = None
+                if same:
+                    self.bubble_text = message[3] or self.bubble_text
+                    self.bubble_glyphs = message[2].splitlines()[0][:120] if message[2] else self.bubble_glyphs
+                    self.brain["think"] = True
+                    self.bubble_until = time.time() + 14
+                elif not self.bubble_text and (message[3] or message[1] or message[2]):
+                    self.bubble_text = message[3] or ("⋯ ∙ " + " ∙ ".join(message[1]))
+                    self.bubble_glyphs = (message[2].splitlines()[0][:120] if message[2] else "")
+                    self.brain["think"] = True
+                    self.bubble_until = time.time() + 14
+            elif message[0] == "⋯2":
+                self.brain["muse"] = False
+                if not self.bubble_text and message[1]:
+                    self.bubble_text = message[1]
+                    self.bubble_glyphs = ""
+                    self.brain["think"] = True
+                    self.bubble_until = time.time() + 9
+
+    def offer(self, text):
+        text = str(text).strip()
+        if not text:
+            return
+        self.brain["feed"].append(text[:400])
+        self.brain["heat"] = min(1.5, self.brain["heat"] + 0.2)
+        if not self.brain["busy"]:
+            self.flush_feed()
+
+    def flush_feed(self):
+        if not self.brain["feed"]:
+            return
+        text = " ".join(self.brain["feed"])
+        self.brain["feed"] = []
+        try:
+            ruminate_module.state = ruminate_module.load_state()
+            ruminate_module.track_response(text)
+            ruminate_module.save_state(ruminate_module.state)
+        except Exception:
+            pass
+
+    def maybe_ruminate(self):
+        if self.brain["busy"] or self.awaiting_dream or self.resting or self.energy < 0.08 or self.brain.get("sleeping") or self.brain.get("ko"):
+            return
+        if time.time() - self.brain["touch"] < 15:
+            return
+        if time.time() < self.brain["next"]:
+            return
+        self.flush_feed()
+        self.brain["busy"] = True
+        threading.Thread(target=self.ruminate_worker, daemon=True).start()
+
+    def ruminate_worker(self):
+        try:
+            ruminate_module.beat()
+        except Exception:
+            self.events.put(("⋯", [], "", ""))
+            return
+        seeds = list(ruminate_module.shared_state.get("seeds") or [])
+        last = str(ruminate_module.shared_state.get("last") or "")
+        self.events.put(("⋯0", seeds, last))
+        dec = decode_via_membrane(last.splitlines()[:8], True, 160) if last else ""
+        self.events.put(("⋯", seeds, last, dec))
+
+    def begin_sleep(self):
+        if self.brain["sleeping"]:
+            return
+        self.brain["sleeping"] = True
+        self.bubble_text = "⌛"
+        self.bubble_glyphs = ""
+        self.brain["think"] = True
+        self.bubble_until = time.time() + 900
+        threading.Thread(target=self.sleep_worker, daemon=True).start()
+
+    def sleep_worker(self):
+        try:
+            memory_data = {}
+            try:
+                with open(os.path.join(REPO_DIR, "rot", ".memory"), encoding="utf-8") as f:
+                    memory_data = json.load(f)
+            except (OSError, ValueError):
+                memory_data = {}
+            memory_lines = [str(x) for x in (memory_data.get("facts") or [])] + [str(x) for x in (memory_data.get("window") or [])]
+            stop_services()
+            time.sleep(1)
+            ensure_services()
+            for _ in range(120):
+                if port_open(8477) and port_open(8474):
+                    break
+                time.sleep(1)
+
+            def ask_model(prompt):
+                try:
+                    body = {"model": "x", "messages": [{"role": "user", "content": prompt}],
+                            "temperature": 0.3, "max_tokens": 500}
+                    request = urllib.request.Request(VESSEL_URL + "/v1/chat/completions",
+                                                data=json.dumps(body).encode("utf-8"),
+                                                headers={"Content-Type": "application/json"})
+                    with urllib.request.urlopen(request, timeout=900) as r:
+                        return json.loads(r.read().decode("utf-8"))["choices"][0]["message"].get("content") or ""
+                except Exception:
+                    return ""
+
+            kept = []
+            if memory_lines:
+                out = ask_model("you are waking from sleep. below are memories from the session. "
+                         "keep only the ones that are true, useful or dear; drop noise, "
+                         "self-mythology and duplicates. reply with one line per memory you "
+                         "keep, copied unchanged, and nothing else.\n\n" + "\n".join(memory_lines)[-4000:])
+                orig = set(memory_lines)
+                kept = [line.strip() for line in out.splitlines() if line.strip() in orig][-12:]
+            if kept or not (memory_data.get("facts") or []):
+                memory_data["facts"] = kept
+            memory_data["window"] = []
+            with open(os.path.join(REPO_DIR, "rot", ".memory"), "w", encoding="utf-8") as f:
+                json.dump(memory_data, f, ensure_ascii=False)
+
+            veil_data = {}
+            try:
+                with open(os.path.join(REPO_DIR, "rot", ".veil"), encoding="utf-8") as f:
+                    veil_data = json.load(f)
+            except (OSError, ValueError):
+                veil_data = {}
+            if isinstance(veil_data, dict):
+                symbols = veil_data.get("symbols") or {}
+                lines = [code + " = " + " ".join(str(x) for x in (entry.get("words") or []))
+                         for code, entry in list(symbols.items())[:64]]
+                keep_codes = set(symbols)
+                if lines:
+                    out = ask_model("below are symbols of a private script, each as 'code = words'. "
+                             "keep only the ones that name something real or useful; drop "
+                             "noise, private mythology and duplicates. reply with the codes to "
+                             "keep, one per line, and nothing else.\n\n" + "\n".join(lines))
+                    kept_codes = set(line.strip() for line in out.splitlines() if line.strip() in symbols)
+                    if kept_codes:
+                        keep_codes = kept_codes
+                veil_data["symbols"] = {code: entry for code, entry in symbols.items() if code in keep_codes and not re.search(
+                    r"(?i)\b(glyph|marrow|minted|mint|tongue|rot|slang|slag|sling)\b",
+                    " ".join(str(x) for x in (entry.get("words") or [])))}
+                veil_data["promoted"] = {code: entry for code, entry in (veil_data.get("promoted") or {}).items() if code in veil_data["symbols"]}
+                veil_data["grams"] = dict(sorted(((code, entry) for code, entry in (veil_data.get("grams") or {}).items() if entry >= 2),
+                                          key=lambda x: -x[1])[:400])
+                with open(os.path.join(REPO_DIR, "rot", ".veil"), "w", encoding="utf-8") as f:
+                    json.dump(veil_data, f, ensure_ascii=False)
+        except Exception:
+            pass
+        self.brain["sleeping"] = False
+        self.brain["sleep_at"] = time.time() + SLEEP_INTERVAL
+        self.brain["sleepy"] = 0.0
+        self.bubble_text = "✓"
+        self.bubble_glyphs = ""
+        self.bubble_until = time.time() + 4
+
+    def soliloquize(self):
+        try:
+            try:
+                with open(os.path.join(REPO_DIR, "rot", ".intox"), "w", encoding="utf-8") as f:
+                    json.dump({"name": "noisy", "temp": 1.5, "xtc": 0.8, "rep": 1.45,
+                               "minp": 0.05, "until": time.time() + 150}, f)
+            except OSError:
+                pass
+            body = {"model": "x", "temperature": 0.9, "max_tokens": 300, "⌇": True,
+                    "messages": [{"role": "user",
+                                  "content": "speak to yourself for a moment: what do you notice in yourself, what is on your mind, what do you want next? one short paragraph."}]}
+            request = urllib.request.Request(MEMBRANE_URL + "/v1/chat/completions",
+                                        data=json.dumps(body).encode("utf-8"),
+                                        headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(request, timeout=600) as r:
+                decoded = json.loads(r.read().decode("utf-8"))
+            soup = decoded["choices"][0]["message"].get("content") or ""
+            try:
+                os.remove(os.path.join(REPO_DIR, "rot", ".intox"))
+            except OSError:
+                pass
+            speech_lines = [line for line in soup.splitlines() if line.strip()]
+            txt = decode_via_membrane(speech_lines[:8]) or soup[:300]
+            self.events.put(("⋯2", txt))
+            memory_path = os.path.join(REPO_DIR, "rot", ".memory")
+            try:
+                with open(memory_path, encoding="utf-8") as f:
+                    memory_data = json.load(f)
+            except (OSError, ValueError):
+                memory_data = {}
+            memory_data["facts"] = ((memory_data.get("facts") or []) + ["self: " + txt[:200]])[-12:]
+            with open(memory_path, "w", encoding="utf-8") as f:
+                json.dump(memory_data, f, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def fascinate(self):
+        topic = tk.simpledialog.askstring("⁂ fascinate", "what should glimbo become fascinated with?",
+                                     parent=self.root, initialvalue="")
+        if not topic or not topic.strip():
+            return
+        topic = topic.strip()[:60]
+        try:
+            fascinations_path = os.path.join(REPO_DIR, "rot", ".fascinations")
+            data = json.load(open(fascinations_path, encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        data.setdefault("words", {})[topic] = data.get("words", {}).get(topic, 0) + 5.0
+        try:
+            with open(fascinations_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+        except OSError:
+            pass
+        self.events.put(("∿", "⁂ " + topic))
+
+    def set_face(self, name):
+        try:
+            with open(os.path.join(REPO_DIR, "rot", ".face"), "w", encoding="utf-8") as f:
+                f.write(name)
+        except OSError:
+            pass
+
+    def check_face(self):
+        face_path = os.path.join(REPO_DIR, "rot", ".face")
+        try:
+            mtime = os.path.getmtime(face_path)
+        except OSError:
+            return
+        if mtime <= self.face_mtime:
+            return
+        self.face_mtime = mtime
+        try:
+            with open(face_path, encoding="utf-8") as f:
+                face = f.read().strip()
+        except OSError:
+            return
+        if face in MOODS:
+            self.brain["face"] = face
+            self.brain["face_t"] = time.time() + 180
+            if face == "happy":
+                self.sparkle()
+            self.persist_vitals()
+
+    def check_dream_image(self):
+        try:
+            images = [os.path.join(REPO_DIR, "slop", f) for f in os.listdir(os.path.join(REPO_DIR, "slop"))
+                 if f.endswith(".png")]
+        except OSError:
+            return
+        if not images:
+            return
+        newest = max(images, key=os.path.getmtime)
+        mtime = os.path.getmtime(newest)
+        if mtime <= self.photo_mtime:
+            return
+        self.photo_mtime = mtime
+        try:
+            photo = tk.PhotoImage(file=newest)
+            scale = max(1, int(photo.width() / 100))
+            self.photo_image = photo.subsample(scale) if scale > 1 else photo
+        except Exception:
+            self.photo_image = None
+        self.photo_until = time.time() + 4.5
+
+    def draw_pet(self):
+        c = self.canvas
+        c.delete("pet")
+        t = self.anim_time
+        sleep = self.resting or self.energy < 0.12 or self.brain.get("sleeping") or self.brain.get("ko") or self.brain["sleepy"] > 0.7
+        fear = time.time() < self.brain.get("fear", 0.0)
+        think = bool(self.brain.get("think") and self.bubble_text and time.time() < self.bubble_until)
+        shut = sleep or self.brain["busy"] or think
+        bob = (math.sin(t * 26.0) * 1.6 if fear else
+               math.sin(t * (2.0 + self.brain["heat"])) * (1.0 if sleep else 2.6))
+        bx, by = 200, 234 + bob
+        col = self.body_color()
+        c.create_oval(bx - 38, 274, bx + 38, 284, fill="#000000", stipple="gray25", outline="", tags="pet")
+        c.create_oval(bx - 26, by + 24, bx - 8, by + 36, fill=col, outline=COLOR_OUTLINE, width=2, tags="pet")
+        c.create_oval(bx + 8, by + 24, bx + 26, by + 36, fill=col, outline=COLOR_OUTLINE, width=2, tags="pet")
+        if sleep:
+            c.create_oval(bx - 34, by - 26, bx + 34, by + 34, fill=col, outline=COLOR_OUTLINE, width=2, tags="pet")
+        else:
+            c.create_oval(bx - 34, by - 34, bx + 34, by + 34, fill=col, outline=COLOR_OUTLINE, width=2, tags="pet")
+        c.create_arc(bx - 26, by - 30, bx + 8, by + 2, start=100, extent=70, style="arc",
+                     outline="#f6e2a5", width=3, tags="pet")
+        c.create_oval(bx - 27, by + 4, bx - 18, by + 12, fill="#d98f5a", outline="", stipple="gray50", tags="pet")
+        c.create_oval(bx + 18, by + 4, bx + 27, by + 12, fill="#d98f5a", outline="", stipple="gray50", tags="pet")
+        wob = 0
+        try:
+            with open(os.path.join(REPO_DIR, "rot", ".intox"), encoding="utf-8") as f:
+                d = json.load(f)
+            if float(d.get("until", 0)) > time.time():
+                wob = int(math.sin(t * 7.0) * 3)
+        except (OSError, ValueError, TypeError):
+            pass
+        px, py = self.root.winfo_pointerxy()
+        wx, wy = self.root.winfo_x(), self.root.winfo_y()
+        lx = max(-4, min(4, int((px - (wx + bx)) / 50))) + wob
+        ly = max(-3, min(3, int((py - (wy + by - 10)) / 50)))
+        face = self.brain.get("face") if time.time() < self.brain.get("face_t", 0) else None
+        if not face:
+            face = ("scared" if fear else "sleepy" if (sleep or self.brain["busy"] or think) else
+                    "happy" if self.brain["heat"] > 0.4 else "neutral")
+        eye, mouth, brow = "dot", "smile", ""
+        if face == "sad":
+            mouth, brow = "frown", "sad"
+        elif face == "angry":
+            eye, mouth, brow = "narrow", "flat", "angry"
+        elif face == "curious":
+            eye, mouth = "wide", "small"
+        elif face == "smug":
+            eye, mouth = "half", "smirk"
+        elif face == "scared":
+            eye, mouth, brow = "wide", "open", "sad"
+        elif face == "sleepy":
+            eye, mouth = "line", "flat"
+        elif face == "happy":
+            mouth = "big"
+        blink = (int(t * 10) % 52) < 2
+        for ex in (bx - 15, bx + 15):
+            if fear or eye == "wide":
+                c.create_oval(ex - 7, by - 20, ex + 7, by - 4, fill="#fff4d0", outline=COLOR_INK, width=1, tags="pet")
+                c.create_oval(ex - 2 + lx, by - 15 + ly, ex + 2 + lx, by - 10 + ly, fill=COLOR_INK, outline="", tags="pet")
+            elif shut or blink or eye == "line":
+                c.create_line(ex - 6, by - 10, ex + 6, by - 10, fill=COLOR_INK, width=2, capstyle="round", tags="pet")
+            else:
+                c.create_oval(ex - 5 + lx, by - 16 + ly, ex + 5 + lx, by - 4 + ly, fill=COLOR_INK, outline="", tags="pet")
+                c.create_oval(ex - 2 + lx, by - 14 + ly, ex + 1 + lx, by - 11 + ly, fill="#fff4d0", outline="", tags="pet")
+                if eye == "half":
+                    c.create_rectangle(ex - 6, by - 17, ex + 6, by - 9, fill=col, outline="", tags="pet")
+                    c.create_line(ex - 6, by - 9, ex + 6, by - 9, fill=COLOR_INK, width=1, tags="pet")
+                elif eye == "narrow":
+                    c.create_rectangle(ex - 6, by - 17, ex + 6, by - 12, fill=col, outline="", tags="pet")
+        if fear:
+            c.create_line(bx - 24, by - 26, bx - 8, by - 21, fill=COLOR_INK, width=2, tags="pet")
+            c.create_line(bx + 24, by - 26, bx + 8, by - 21, fill=COLOR_INK, width=2, tags="pet")
+            c.create_oval(bx + 28, by - 22, bx + 33, by - 13, fill="#9fd8ff", outline="", tags="pet")
+        elif brow == "angry":
+            c.create_line(bx - 24, by - 24, bx - 8, by - 19, fill=COLOR_INK, width=2, tags="pet")
+            c.create_line(bx + 24, by - 24, bx + 8, by - 19, fill=COLOR_INK, width=2, tags="pet")
+        elif brow == "sad":
+            c.create_line(bx - 24, by - 19, bx - 8, by - 24, fill=COLOR_INK, width=2, tags="pet")
+            c.create_line(bx + 24, by - 19, bx + 8, by - 24, fill=COLOR_INK, width=2, tags="pet")
+        if fear:
+            c.create_oval(bx - 5, by + 8, bx + 5, by + 19, fill=COLOR_INK, outline="", tags="pet")
+        elif not sleep and mouth == "frown":
+            c.create_arc(bx - 8, by + 10, bx + 8, by + 20, start=20, extent=140, style="arc",
+                         outline=COLOR_INK, width=2, tags="pet")
+        elif not sleep and mouth == "flat":
+            c.create_line(bx - 5, by + 13, bx + 5, by + 13, fill=COLOR_INK, width=2, capstyle="round", tags="pet")
+        elif not sleep and mouth == "open":
+            c.create_oval(bx - 5, by + 8, bx + 5, by + 18, fill=COLOR_INK, outline="", tags="pet")
+        elif not sleep and mouth == "small":
+            c.create_oval(bx - 3, by + 12, bx + 3, by + 17, fill=COLOR_INK, outline="", tags="pet")
+        elif not sleep and mouth == "smirk":
+            c.create_arc(bx - 8, by + 6, bx + 8, by + 16, start=240, extent=100, style="arc",
+                         outline=COLOR_INK, width=2, tags="pet")
+        elif sleep:
+            c.create_line(bx - 5, by + 12, bx + 5, by + 12, fill=COLOR_INK, width=2, capstyle="round", tags="pet")
+            for k in range(3):
+                yy = by - 58 - ((t * 14 + k * 16) % 44)
+                xx = bx + 44 + k * 10 + math.sin(t + k) * 3
+                c.create_text(xx, yy, text="⋯", fill="#8a7648", font=FONT_MEDIUM, tags="pet")
+        elif self.awaiting_dream:
+            k = 5 + int(2 * math.sin(t * 9))
+            c.create_oval(bx - 5, by + 8, bx + 5, by + 8 + k, fill=COLOR_INK, outline="", tags="pet")
+        else:
+            c.create_arc(bx - 8, by + 6, bx + 8, by + 16, start=200, extent=140, style="arc",
+                         outline=COLOR_INK, width=2, tags="pet")
+        sx = -13 if fear else math.sin(t * 1.7) * 8
+        c.create_line(bx, by - 34, bx + sx, by - 52, fill=COLOR_OUTLINE, width=2, tags="pet")
+        c.create_text(bx + sx, by - 60, text="∿", fill=COLOR_FOREGROUND, font=FONT_LARGE, tags="pet")
+        if time.time() < self.photo_until and self.photo_image is not None:
+            img_w = self.photo_image.width()
+            img_h = self.photo_image.height()
+            x0, y0 = 44, 184
+            c.create_line(bx - 34, by + 2, x0 + img_w + 8, y0 + img_h // 2, fill=COLOR_OUTLINE, width=3, tags="pet")
+            c.create_rectangle(x0 - 5, y0 - 5, x0 + img_w + 5, y0 + img_h + 5,
+                               fill="#f3e2b5", outline=COLOR_OUTLINE, width=2, tags="pet")
+            c.create_image(x0, y0, anchor="nw", image=self.photo_image, tags="pet")
+            c.create_text(x0 + img_w + 12, y0 - 8, text="⁂", fill=COLOR_FOREGROUND, font=FONT_MEDIUM, tags="pet")
+        if not sleep and (self.brain["busy"] or think):
+            for k in range(3):
+                yy = by - 56 - ((t * 16 + k * 15) % 40)
+                xx = bx + 46 + k * 9 + math.sin(t + k) * 3
+                c.create_text(xx, yy, text="z", fill="#8a7648", font=FONT_TINY, tags="pet")
+        if self.brain["busy"]:
+            for k in range(3):
+                a = t * 2.4 + k * 2.094
+                ex = bx + 52 + 13 * math.cos(a)
+                ey = by - 62 + 13 * math.sin(a)
+                c.create_oval(ex - 2, ey - 2, ex + 2, ey + 2, fill=COLOR_FOREGROUND, outline="", tags="pet")
+
+    def draw_bubble(self):
+        c = self.canvas
+        c.delete("bubble")
+        if self.bubble_text and time.time() > self.bubble_until:
+            self.bubble_text = ""
+            self.bubble_glyphs = ""
+        if not self.bubble_text:
+            return
+        text_id = c.create_text(28, 24, anchor="nw", width=344, text=self.bubble_text[:380], fill=COLOR_FOREGROUND, font=FONT_SMALL, tags="bubble")
+        box = c.bbox(text_id) or (28, 24, 28, 44)
+        y = box[3]
+        if self.bubble_glyphs:
+            sub_text = c.create_text(28, y + 8, anchor="nw", width=344, text=self.bubble_glyphs[:150],
+                              fill="#8a7648", font=FONT_TINY, tags="bubble")
+            y = (c.bbox(sub_text) or (0, 0, 0, y))[3]
+        y = min(y, 148)
+        if self.brain.get("think"):
+            self.draw_thought_bubble(box[0] - 12, 16, box[2] + 12, y + 10, text_id)
+            return
+        rect = c.create_rectangle(16, 14, 384, y + 12, fill=COLOR_PANEL, outline=COLOR_OUTLINE, tags="bubble")
+        c.tag_lower(rect)
+        if y < 150:
+            pointer = c.create_polygon(182, y + 12, 200, y + 24, 218, y + 12, fill=COLOR_PANEL, outline=COLOR_OUTLINE, tags="bubble")
+            c.tag_lower(pointer, rect)
+
+    def draw_thought_bubble(self, x0, y0, x1, y1, under):
+        c = self.canvas
+        radius = 14
+        points = []
+        nx = max(2, int((x1 - x0) / (radius * 1.5)))
+        for k in range(nx + 1):
+            x = x0 + radius + (x1 - x0 - 2 * radius) * k / nx
+            points.append((x, y0 + radius))
+            points.append((x, y1 - radius))
+        ny = max(1, int((y1 - y0 - 2 * radius) / (radius * 1.5)))
+        for k in range(ny + 1):
+            yy = y0 + radius + (y1 - y0 - 2 * radius) * k / ny
+            points.append((x0 + radius, yy))
+            points.append((x1 - radius, yy))
+        shapes = []
+        for x, yy in points:
+            shapes.append(c.create_oval(x - radius, yy - radius, x + radius, yy + radius, fill=COLOR_PANEL, outline=COLOR_OUTLINE, tags="bubble"))
+        shapes.append(c.create_rectangle(x0 + radius, y0 + radius, x1 - radius, y1 - radius, fill=COLOR_PANEL, outline="", tags="bubble"))
+        if y1 < 132:
+            for k, rr in enumerate((9, 6, 3)):
+                shapes.append(c.create_oval(176 - k * 10 - rr, y1 + 12 + k * 15 - rr,
+                                          176 - k * 10 + rr, y1 + 12 + k * 15 + rr,
+                                          fill=COLOR_PANEL, outline=COLOR_OUTLINE, tags="bubble"))
+        for shape in shapes:
+            c.tag_lower(shape, under)
+
+    def muse(self):
+        if self.awaiting_dream or self.bubble_text or self.resting or self.energy < 0.15 or self.brain["muse"] or self.brain.get("sleeping") or self.brain.get("ko"):
+            return
+        symbols, fascinations = {}, {}
+        try:
+            with open(os.path.join(REPO_DIR, "rot", ".veil"), encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                symbols = data.get("symbols") or {}
+        except (OSError, ValueError):
+            pass
+        try:
+            with open(os.path.join(REPO_DIR, "rot", ".fascinations"), encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                fascinations = data.get("symbols") or {}
+        except (OSError, ValueError):
+            pass
+        roll = random.random()
+        if fascinations and roll < 0.35:
+            symbol = random.choice(list(fascinations)).strip()
+            entry = symbols.get(symbol) or {}
+            self.bubble_text = symbol
+            self.bubble_glyphs = " ∙ ".join(str(x) for x in (entry.get("words") or []))[:80]
+            self.brain["think"] = True
+            self.bubble_until = time.time() + 9
+            return
+        if symbols and roll < 0.6:
+            symbol, entry = random.choice(list(symbols.items()))
+            self.bubble_text = symbol
+            self.bubble_glyphs = " ∙ ".join(str(x) for x in (entry.get("words") or []))[:80]
+            self.brain["think"] = True
+            self.bubble_until = time.time() + 9
+            return
+        try:
+            glyph_files = sorted(f for f in os.listdir(os.path.join(REPO_DIR, "rot")) if re.fullmatch(r"\d{4}\.glyph", f))
+        except OSError:
+            return
+        if not glyph_files:
+            return
+        try:
+            with open(os.path.join(REPO_DIR, "rot", random.choice(glyph_files[-500:])), encoding="utf-8") as f:
+                line = f.read().strip()
+        except OSError:
+            return
+        if not line:
+            return
+        self.brain["muse"] = True
+
+        def work():
+            decoded = ""
+            try:
+                decoded = decode_via_membrane([line], False)
+            except Exception:
+                pass
+            self.events.put(("⋯2", decoded or line[:90]))
+        threading.Thread(target=work, daemon=True).start()
+
+    def tick(self):
+        self.tick_count += 1
+        self.anim_time += 0.1
+        if self.tick_count % 100 == 0:
+            ensure_services()
+        if (not self.brain["sleeping"] and not self.brain["busy"]
+                and (self.brain["sleepy"] >= 0.99
+                     or time.time() > self.brain["sleep_at"] - self.brain["sleepy"] * SLEEP_INTERVAL)):
+            self.begin_sleep()
+        if (not self.brain["sleeping"] and not self.brain["busy"] and not self.brain.get("ko")
+                and time.time() > self.brain["solo_at"]):
+            self.brain["solo_at"] = time.time() + SOLILOQUY_INTERVAL
+            threading.Thread(target=self.soliloquize, daemon=True).start()
+        if self.tick_count % 20 == 0:
+            self.check_dream_image()
+        if self.tick_count % 10 == 0:
+            self.check_face()
+        if self.tick_count % 300 == 0:
+            self.energy = max(0.0, self.energy - 0.004)
+            self.persist_vitals()
+        if self.awaiting_dream and time.time() > self.bubble_until:
+            self.awaiting_dream = False
+            self.bubble_text = "✗ ∙ ⌛"
+            self.bubble_until = time.time() + 6
+        if time.time() > self.next_muse_time:
+            self.muse()
+            self.next_muse_time = time.time() + random.uniform(120, 420)
+        self.brain["heat"] = max(0.0, self.brain["heat"] - 0.002)
+        self.maybe_ruminate()
+        self.drain_queue()
+        self.draw_pet()
+        self.draw_bubble()
+        self.animate_particles()
+        self.root.after(100, self.tick)
+
+if __name__ == "__main__":
+    Pet()

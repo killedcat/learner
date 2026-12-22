@@ -1,0 +1,17 @@
+crack/models/
+crack/run/
+crack/venv/
+crack/bin/
+marrow/build/
+marrow/llama.cpp/models/
+marrow/llama.cpp/docs/ops/
+marrow/llama.cpp/benches/*.log
+cell/
+rot/
+__pycache__/
+slop/
+*.marrow
+
+gloss.coins
+tokens_new/
+.fila.db/
