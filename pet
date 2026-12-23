@@ -200,7 +200,7 @@ def dream_turn_worker(out_queue, text):
     def beam(event):
         v = event.get("∇")
         if v is not None and str(v).strip():
-            out_queue.put(("∿", str(v)))
+            out_queue.put(("∿", str(v), str(event.get("Ο") or "")))
     try:
         turn_result = dream_module.turn(text, beam)
     except Exception as event:
@@ -210,7 +210,9 @@ def dream_turn_worker(out_queue, text):
         out_queue.put(("✗", "∅"))
         return
     seed, glyph_lines, actions, weather_lines = turn_result
-    out_queue.put(("⊙", decode_via_membrane(glyph_lines + actions), glyph_lines + actions))
+    lines = glyph_lines + actions
+    fallback = decode_via_membrane(lines, False) if lines else ""
+    out_queue.put(("⊙", fallback, lines))
 
 class Pet:
     def __init__(self):
@@ -330,14 +332,14 @@ class Pet:
         self.root.focus_set()
 
     def on_submit(self, e=None):
+        if self.awaiting_dream:
+            self.bubble_text = "⌛"
+            self.bubble_until = time.time() + 2
+            return
         text = self.entry.get().strip()
         self.entry.delete(0, "end")
         self.hide_input()
         if not text:
-            return
-        if self.awaiting_dream:
-            self.bubble_text = "⌛"
-            self.bubble_until = time.time() + 2
             return
         self.awaiting_dream = True
         self.resting = False
@@ -475,10 +477,13 @@ class Pet:
                 return
             if message[0] == "∿":
                 self.bubble_text = message[1][-640:]
+                if len(message) > 2 and message[2]:
+                    self.bubble_glyphs = str(message[2])[-160:]
                 self.brain["think"] = False
                 self.bubble_until = max(self.bubble_until, time.time() + 5)
             elif message[0] == "⊙":
-                self.bubble_text = message[1] or "∅"
+                if not self.bubble_text or self.bubble_text in ("∿", "⌛"):
+                    self.bubble_text = message[1] or "∅"
                 self.bubble_glyphs = " ".join(message[2])[:160]
                 self.brain["think"] = False
                 self.bubble_until = time.time() + 18
@@ -1026,7 +1031,7 @@ class Pet:
                      or time.time() > self.brain["sleep_at"] - self.brain["sleepy"] * SLEEP_INTERVAL)):
             self.begin_sleep()
         if (not self.brain["sleeping"] and not self.brain["busy"] and not self.brain.get("ko")
-                and time.time() > self.brain["solo_at"]):
+                and not self.awaiting_dream and time.time() > self.brain["solo_at"]):
             self.brain["solo_at"] = time.time() + SOLILOQUY_INTERVAL
             threading.Thread(target=self.soliloquize, daemon=True).start()
         if self.tick_count % 20 == 0:
