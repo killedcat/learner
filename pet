@@ -790,7 +790,7 @@ class Pet:
         sleep = self.resting or self.energy < 0.12 or self.brain.get("sleeping") or self.brain.get("ko") or self.brain["sleepy"] > 0.7
         fear = time.time() < self.brain.get("fear", 0.0)
         think = bool(self.brain.get("think") and self.bubble_text and time.time() < self.bubble_until)
-        shut = sleep or self.brain["busy"] or think
+        shut = sleep
         bob = (math.sin(t * 26.0) * 1.6 if fear else
                math.sin(t * (2.0 + self.brain["heat"])) * (1.0 if sleep else 2.6))
         bx, by = 200, 234 + bob
@@ -820,8 +820,11 @@ class Pet:
         ly = max(-3, min(3, int((py - (wy + by - 10)) / 50)))
         face = self.brain.get("face") if time.time() < self.brain.get("face_t", 0) else None
         if not face:
-            face = ("scared" if fear else "sleepy" if (sleep or self.brain["busy"] or think) else
+            face = ("scared" if fear else "sleepy" if sleep else
+                    "thoughtful" if (self.brain["busy"] or think) else
                     "happy" if self.brain["heat"] > 0.4 else "neutral")
+        if face == "thoughtful":
+            ly = min(ly, -2)
         eye, mouth, brow = "dot", "smile", ""
         if face == "sad":
             mouth, brow = "frown", "sad"
@@ -829,6 +832,8 @@ class Pet:
             eye, mouth, brow = "narrow", "flat", "angry"
         elif face == "curious":
             eye, mouth = "wide", "small"
+        elif face == "thoughtful":
+            eye, mouth, brow = "dot", "small", "one"
         elif face == "smug":
             eye, mouth = "half", "smirk"
         elif face == "scared":
@@ -862,6 +867,9 @@ class Pet:
         elif brow == "sad":
             c.create_line(bx - 24, by - 19, bx - 8, by - 24, fill=COLOR_INK, width=2, tags="pet")
             c.create_line(bx + 24, by - 19, bx + 8, by - 24, fill=COLOR_INK, width=2, tags="pet")
+        elif brow == "one":
+            c.create_line(bx - 24, by - 28, bx - 8, by - 25, fill=COLOR_INK, width=2, tags="pet")
+            c.create_line(bx + 24, by - 20, bx + 8, by - 20, fill=COLOR_INK, width=2, tags="pet")
         if fear:
             c.create_oval(bx - 5, by + 8, bx + 5, by + 19, fill=COLOR_INK, outline="", tags="pet")
         elif not sleep and mouth == "frown":
@@ -881,7 +889,7 @@ class Pet:
             for k in range(3):
                 yy = by - 58 - ((t * 14 + k * 16) % 44)
                 xx = bx + 44 + k * 10 + math.sin(t + k) * 3
-                c.create_text(xx, yy, text="⋯", fill="#8a7648", font=FONT_MEDIUM, tags="pet")
+                c.create_text(xx, yy, text="z", fill="#8a7648", font=FONT_MEDIUM, tags="pet")
         elif self.awaiting_dream:
             k = 5 + int(2 * math.sin(t * 9))
             c.create_oval(bx - 5, by + 8, bx + 5, by + 8 + k, fill=COLOR_INK, outline="", tags="pet")
@@ -900,11 +908,6 @@ class Pet:
                                fill="#f3e2b5", outline=COLOR_OUTLINE, width=2, tags="pet")
             c.create_image(x0, y0, anchor="nw", image=self.photo_image, tags="pet")
             c.create_text(x0 + img_w + 12, y0 - 8, text="⁂", fill=COLOR_FOREGROUND, font=FONT_MEDIUM, tags="pet")
-        if not sleep and (self.brain["busy"] or think):
-            for k in range(3):
-                yy = by - 56 - ((t * 16 + k * 15) % 40)
-                xx = bx + 46 + k * 9 + math.sin(t + k) * 3
-                c.create_text(xx, yy, text="z", fill="#8a7648", font=FONT_TINY, tags="pet")
         if self.brain["busy"]:
             for k in range(3):
                 a = t * 2.4 + k * 2.094
