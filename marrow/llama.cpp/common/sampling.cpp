@@ -172,13 +172,6 @@ struct common_sampler {
             }
             // ⟡0008
             const float dream = llama_vocab_marrow_dreaming();
-            if (dream != 0.0f) {
-                for (llama_token token_id = (llama_token) n_base; token_id < n_vocab; token_id++) {
-                    if (llama_vocab_marrow_is_minted(model, token_id)) {
-                        cur[token_id].logit += dream;
-                    }
-                }
-            }
             // ⟡0009: center the minted block — untrained rows share the pad mean
             // and would co-fire; softmax only needs their contrast. the margin
             // keeps an untrained tongue below the base tail: it rises as dreams
@@ -196,6 +189,13 @@ struct common_sampler {
                 for (llama_token token_id = (llama_token) n_base; token_id < n_vocab; token_id++) {
                     if (llama_vocab_marrow_is_minted(model, token_id)) {
                         cur[token_id].logit -= mavg + 25.0f;
+                    }
+                }
+            }
+            if (dream != 0.0f) {
+                for (llama_token token_id = (llama_token) n_base; token_id < n_vocab; token_id++) {
+                    if (llama_vocab_marrow_is_minted(model, token_id)) {
+                        cur[token_id].logit += dream;
                     }
                 }
             }

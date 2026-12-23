@@ -29,7 +29,7 @@ shared_state = {"beats": 0, "born": time.time(), "lines": [], "seeds": [], "last
 state_lock = threading.Lock()
 
 WORD_RE = re.compile(r"[A-Za-z][A-Za-z']+")
-GLYPH_RE = re.compile(r"⌇[0-9]{3}|⌇.{4}")
+GLYPH_RE = re.compile(r"⌇[0-9]{3}|⌇.{4}|∙[⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇]{5}")
 
 def load_state():
     try:
@@ -137,10 +137,10 @@ def mint_from_echo(echo):
             try:
                 piece = "∙" + "".join(random.choice("⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇") for _ in range(5))
                 resp = http_post(VESSEL_URL + "/mint", {"piece": piece, "sources": [ta, tb, entry["c"], entry["x"]]})
-                return f"{resp['id']}", entry
+                return f"{resp['id']}", entry, piece
             except Exception:
                 break
-    return None, None
+    return None, None, None
 
 def dream(beats, seeds, explore, echo_lines):
     temperature = EXPLORE_TEMP if explore else RUMINATE_TEMP
@@ -183,14 +183,14 @@ def beat():
         for entry in echoes:
             echo_lines.append("echo ∙ " + str(entry.get("cp", "")) + " ∙ " + str(entry.get("xp", ""))
                               + " ∙ " + f"{entry.get('score', 0):.2f}")
-        minted, mint_source = mint_from_echo(echo)
+        minted, mint_source, mint_piece = mint_from_echo(echo)
         if minted:
-            echo_lines.append("born ∙ " + minted + " ∴ " + str(mint_source.get("cp", ""))
+            echo_lines.append("born ∙ " + (mint_piece or minted) + " ∴ " + str(mint_source.get("cp", ""))
                               + " ∙ " + str(mint_source.get("xp", "")))
     response_text = dream(state["beats"] + 1, seeds, explore, echo_lines)
     track_response(response_text)
     if minted:
-        state["symbols"]["⌇" + minted.zfill(3)[-3:]] = state["symbols"].get("⌇" + minted.zfill(3)[-3:], 0.0) + 4.0
+        state["symbols"][mint_piece] = state["symbols"].get(mint_piece, 0.0) + 4.0
     state["beats"] += 1
     save_state(state)
     with state_lock:

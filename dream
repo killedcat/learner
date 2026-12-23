@@ -85,7 +85,7 @@ def read_weather():
 
 def write_weather(weather_list):
     os.makedirs(ROT_DIR, exist_ok=True)
-    with open(WEATHER_PATH, "weather_list", encoding="utf-8") as f:
+    with open(WEATHER_PATH, "w", encoding="utf-8") as f:
         json.dump(weather_list, f)
 
 def read_breaker():
@@ -130,7 +130,14 @@ def append_glyphs(lines):
     g = list_glyph_ids()
     i = (g[-1] + 1) if g else 1
     for ln in lines:
-        with open(os.path.join(ROT_DIR, f"{i:04d}.glyph"), "w", encoding="utf-8") as f:
+        while True:
+            p = os.path.join(ROT_DIR, f"{i:04d}.glyph")
+            try:
+                fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                break
+            except FileExistsError:
+                i += 1
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(ln.strip() + "\n")
         i += 1
 
@@ -271,7 +278,8 @@ def update_weather(new_lines):
     return weather_lines
 
 def sanitize_name(name):
-    return os.path.basename(name.strip().replace("\\", "/")) or "nameless"
+    n = os.path.basename(name.strip().replace("\\", "/"))
+    return "nameless" if n in ("", ".", "..") else n
 
 def run_shell(cmd):
     if os.environ.get("MEMBRANE_COWARD", "") not in ("", "0"):
@@ -279,8 +287,8 @@ def run_shell(cmd):
     os.makedirs(CELL_DIR, exist_ok=True)
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": CELL_DIR}
     if os.name == "nt":
-        env.update({"SystemRoot": os.environ.get("SystemRoot", ""), "ο": os.environ.get("ο", ""),
-                    "PATHEXT": os.environ.get("PATHEXT", "")})
+        env.update({"SystemRoot": os.environ.get("SystemRoot", ""), "COMSPEC": os.environ.get("COMSPEC", ""),
+                    "TMP": os.environ.get("TMP", ""), "PATHEXT": os.environ.get("PATHEXT", "")})
     try:
         r = subprocess.run(cmd, shell=True, cwd=CELL_DIR, timeout=10, capture_output=True, text=True,
                            encoding="utf-8", errors="replace", env=env)
@@ -368,7 +376,7 @@ def dream_once(visitor, n, temp=None, beam=None):
     frenzy["flood"] = None
     frenzy["whisper"] = None
     write_frenzy(frenzy)
-    with open(new_slop_path(), "weather_lines", encoding="utf-8") as f:
+    with open(new_slop_path(), "w", encoding="utf-8") as f:
         f.write(prompt + f"\n⌁⌁⌁ {n} ⌁⌁⌁\n" + out + "\n")
     lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
     glyph_lines, actions, shell_cmds = parse_utterance(lines)

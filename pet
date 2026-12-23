@@ -202,10 +202,15 @@ def dream_turn_worker(out_queue, text):
         if v is not None and str(v).strip():
             out_queue.put(("∿", str(v)))
     try:
-        seed, glyph_lines, actions, weather_lines = dream_module.turn(text, beam)
-        out_queue.put(("⊙", decode_via_membrane(glyph_lines + actions), glyph_lines + actions))
+        turn_result = dream_module.turn(text, beam)
     except Exception as event:
         out_queue.put(("✗", repr(event)[:160]))
+        return
+    if turn_result is None:
+        out_queue.put(("✗", "∅"))
+        return
+    seed, glyph_lines, actions, weather_lines = turn_result
+    out_queue.put(("⊙", decode_via_membrane(glyph_lines + actions), glyph_lines + actions))
 
 class Pet:
     def __init__(self):
@@ -1016,7 +1021,7 @@ class Pet:
         self.anim_time += 0.1
         if self.tick_count % 100 == 0:
             ensure_services()
-        if (not self.brain["sleeping"] and not self.brain["busy"]
+        if (not self.brain["sleeping"] and not self.brain["busy"] and not self.awaiting_dream
                 and (self.brain["sleepy"] >= 0.99
                      or time.time() > self.brain["sleep_at"] - self.brain["sleepy"] * SLEEP_INTERVAL)):
             self.begin_sleep()

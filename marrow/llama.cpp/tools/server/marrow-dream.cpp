@@ -260,7 +260,6 @@ void marrow_engine::drift_gate(int & gated, int & baked) {
         if (!vocab->marrow_is_minted(id)) {
             continue;
         }
-        const std::vector<llama_token> * srcs = vocab->marrow_sources_of(id);
         float drift_now = 0.0f;
         {
             std::vector<float> birth(n_embd, 0.0f);
@@ -293,32 +292,29 @@ void marrow_engine::drift_gate(int & gated, int & baked) {
             bake_candidates.insert(id);
         }
         if (velocity > 0.08f) {
-            const auto src_it = prev_drift.find(id);
-            if (src_it != prev_drift.end()) {
-                std::vector<float> birth(n_embd, 0.0f);
-                if (!llama_vocab_marrow_birth_row(model, id, birth.data(), n_embd)) {
-                    continue;
-                }
-                std::vector<float> cur(n_embd, 0.0f);
-                if (llama_model_get_tok_embd_rows(model, &id, 1, cur.data()) == 0) {
-                    continue;
-                }
-                float d = 0.0f;
-                for (int64_t i = 0; i < n_embd; ++i) {
-                    d += (cur[i] - birth[i]) * (cur[i] - birth[i]);
-                }
-                const float dn = std::sqrt(d);
-                if (dn <= 0) {
-                    continue;
-                }
-                const float damp = std::max(0.0f, dn - 0.08f) / dn;
-                std::vector<float> pulled(n_embd, 0.0f);
-                for (int64_t i = 0; i < n_embd; ++i) {
-                    pulled[i] = birth[i] + damp * (cur[i] - birth[i]);
-                }
-                llama_vocab_marrow_set_row(model, id, pulled.data(), n_embd);
-                ++gated;
+            std::vector<float> birth(n_embd, 0.0f);
+            if (!llama_vocab_marrow_birth_row(model, id, birth.data(), n_embd)) {
+                continue;
             }
+            std::vector<float> cur(n_embd, 0.0f);
+            if (llama_model_get_tok_embd_rows(model, &id, 1, cur.data()) == 0) {
+                continue;
+            }
+            float d = 0.0f;
+            for (int64_t i = 0; i < n_embd; ++i) {
+                d += (cur[i] - birth[i]) * (cur[i] - birth[i]);
+            }
+            const float dn = std::sqrt(d);
+            if (dn <= 0) {
+                continue;
+            }
+            const float damp = std::max(0.0f, dn - 0.08f) / dn;
+            std::vector<float> pulled(n_embd, 0.0f);
+            for (int64_t i = 0; i < n_embd; ++i) {
+                pulled[i] = birth[i] + damp * (cur[i] - birth[i]);
+            }
+            llama_vocab_marrow_set_row(model, id, pulled.data(), n_embd);
+            ++gated;
         }
     }
     for (auto id : bake_candidates) {
@@ -350,6 +346,9 @@ void marrow_engine::meta_mint(bool & minted) {
             const uint32_t lim = std::min<uint32_t>(count, 32);
             std::vector<uint32_t> living;
             for (uint32_t k = 0; k < lim; ++k) {
+                if (!vocab->marrow_is_minted((llama_token)(n_base + k))) {
+                    continue;
+                }
                 const float * r = rows + (size_t) k * n_embd;
                 float n2 = 0.0f;
                 for (int64_t i = 0; i < n_embd; ++i) {
@@ -479,9 +478,8 @@ void marrow_engine::add_entry(const std::vector<llama_token> & tail,
                 victim  = i;
             }
         }
-        if (victim == buf.size()) {
-            victim = 0;
+        if (victim < buf.size()) {
+            buf.erase(buf.begin() + (long) victim);
         }
-        buf.erase(buf.begin() + (long) victim);
     }
 }

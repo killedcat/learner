@@ -1,4 +1,6 @@
-import hashlib, os, re, sys
+import hashlib, os, re, sys, threading
+
+MINT_LOCK = threading.Lock()
 
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 GLOSSARY_PATH = os.path.join(REPO_DIR, "GLOSSARY.md")
@@ -44,7 +46,7 @@ def parse_glossary(glossary_path=GLOSSARY_PATH):
             if tail.startswith("✦"):
                 encoded = tail[1:].strip()
                 if len(encoded) > 2 and encoded[0] == "⟨" and encoded[-1] == "⟩" \
-                        and re.fullmatch("[" + ENCODE_ALPHABET + "]+", encoded[1:-1]):
+                        and re.fullmatch("(?:[" + ENCODE_ALPHABET + "]{2})+", encoded[1:-1]):
                     words = [normalize(x) for x in decode_from_glyphs(encoded[1:-1]).split("·")]
                 else:
                     words = [normalize(x.replace("✦", " ")) for x in ("✦" + tail).split("·")]
@@ -85,25 +87,26 @@ class CoinLedger:
 
     def lookup_or_mint(self, word):
         word = word.lower()
-        if word in self.word_to_coin:
-            return self.word_to_coin[word]
-        coin = mint_coin_id(word, self.used_coins)
-        self.word_to_coin[word] = coin
-        self.coin_to_word[coin] = word
-        self.used_coins.add(coin)
-        if self.coins_path:
-            try:
-                with open(self.coins_path, "a", encoding="utf-8") as coins_file:
-                    coins_file.write(f"{word} = {coin}\n")
-            except OSError:
-                self.coins_path = None
-        return coin
+        with MINT_LOCK:
+            if word in self.word_to_coin:
+                return self.word_to_coin[word]
+            coin = mint_coin_id(word, self.used_coins)
+            self.word_to_coin[word] = coin
+            self.coin_to_word[coin] = word
+            self.used_coins.add(coin)
+            if self.coins_path:
+                try:
+                    with open(self.coins_path, "a", encoding="utf-8") as coins_file:
+                        coins_file.write(f"{word} = {coin}\n")
+                except OSError:
+                    self.coins_path = None
+            return coin
 
 def segment_text(text, glossary=None, coin_ledger=None):
-    coin_ledger = CoinLedger(None) if coin_ledger is None else coin_ledger
+    coin_ledger = CoinLedger(COINS_PATH) if coin_ledger is None else coin_ledger
     glossary = parse_glossary() if glossary is None else glossary
     concept_map = {}
-    for glyph, words in glossary[0]:
+    for glyph, words in (glossary[0] if glossary else []):
         for word in words:
             word_key = tuple(re.findall(r"[a-z0-9]+", word))
             if word_key:
@@ -135,8 +138,9 @@ def segment_text(text, glossary=None, coin_ledger=None):
 
 def decode_text(text, glossary=None, coin_ledger=None):
     glossary = parse_glossary() if glossary is None else glossary
+    coin_ledger = CoinLedger(COINS_PATH) if coin_ledger is None else coin_ledger
     multi_map, word_map = {}, {}
-    for glyph, word in glossary[1]:
+    for glyph, word in (glossary[1] if glossary else []):
         if len(glyph) > 1:
             multi_map.setdefault(glyph, word)
         else:

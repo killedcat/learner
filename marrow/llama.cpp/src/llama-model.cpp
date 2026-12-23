@@ -4163,8 +4163,12 @@ bool llama_vocab_marrow_bake(const struct llama_model * model, llama_token clone
     }
 
     // the drift each ingredient inherits, quantized in the base coat, in place
+    bool sedimented = false;
     for (size_t s = 0; s < srcs->size(); s++) {
         const llama_token dst = (*srcs)[s];
+        if (dst < 0 || dst >= (llama_token) n_base) {
+            continue;
+        }
         std::vector<float> nd(n_embd, 0.0f);
         for (int64_t i = 0; i < n_embd; i++) {
             nd[i] = srows[s * n_embd + i] + (L[i] - M[i]);
@@ -4173,8 +4177,9 @@ bool llama_vocab_marrow_bake(const struct llama_model * model, llama_token clone
         std::vector<char> q(row_bytes);
         ggml_quantize_chunk(model->tok_embd->type, nd.data(), q.data(), 0, 1, n_embd, nullptr);
         ggml_backend_tensor_set(model->tok_embd, q.data(), (size_t) dst * model->tok_embd->nb[1], row_bytes);
+        sedimented = true;
     }
-    return true;
+    return sedimented;
 }
 
 uint32_t llama_vocab_marrow_count(const struct llama_model * model) {

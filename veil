@@ -560,6 +560,18 @@ def promote_grams(veil_state, ids, words):
                         update_minted(veil_state)
                 except Exception:
                     pass
+    lowered2 = lowered[:]
+    spans = []
+    for code, entry in veil_state["symbols"].items():
+        n = len(entry["words"])
+        span_words = [x.lower() for x in entry["words"]]
+        for i in range(len(lowered2) - n + 1):
+            if lowered2[i:i + n] == span_words:
+                spans.append((i, i + n, code))
+    used_codes = {code for _, _, code in spans}
+    for code, entry in veil_state["symbols"].items():
+        if code in used_codes:
+            entry["last"] = veil_state["count"]
     for code, entry in list(veil_state["symbols"].items()):
         if veil_state["count"] - entry["last"] > 8 or not all(is_plain_word(z) for z in entry["words"]):
             del veil_state["symbols"][code]
@@ -573,16 +585,7 @@ def promote_grams(veil_state, ids, words):
                         response.read()
                 except Exception:
                     pass
-    for entry in veil_state["symbols"].values():
-        entry["last"] = veil_state["count"]
-    lowered2 = lowered[:]
-    spans = []
-    for code, entry in veil_state["symbols"].items():
-        n = len(entry["words"])
-        span_words = [x.lower() for x in entry["words"]]
-        for i in range(len(lowered2) - n + 1):
-            if lowered2[i:i + n] == span_words:
-                spans.append((i, i + n, code))
+    spans = [(a, b, code) for a, b, code in spans if code in veil_state["symbols"]]
     spans.sort(key=lambda x: (-(x[1] - x[0]), x[0]))
     used, pairs = set(), []
     i = 0
@@ -670,15 +673,15 @@ WEBSEEN_PATH = os.path.join(REPO_DIR, "rot", ".webseen")
 def load_dose():
     try:
         with open(DOSE_PATH, encoding="utf-8") as f:
-            return max(0.2, min(0.6, float(f.read().strip())))
+            return max(0.08, min(0.45, float(f.read().strip())))
     except (OSError, ValueError):
-        return 0.5
+        return max(0.08, min(0.45, TONGUE_DOSE_DEFAULT))
 tongue_dose = load_dose()
 last_drift = 0.0
 
 def decay_dose():
     global tongue_dose
-    tongue_dose = max(0.2, tongue_dose - 0.08)
+    tongue_dose = max(0.08, tongue_dose - 0.08)
     try:
         with open(DOSE_PATH, "w", encoding="utf-8") as file_handle:
             file_handle.write(str(round(tongue_dose, 3)))
@@ -1160,7 +1163,6 @@ class VeilHandler(BaseHTTPRequestHandler):
                         remember_fact(remember_request)
                 if activity_log:
                     record_log(activity_log)
-                    activity_log = []
                 ids = encode_text(reply)
                 update_dose(ids)
 
@@ -1281,7 +1283,7 @@ class VeilHandler(BaseHTTPRequestHandler):
                             if response_data.get("error"):
                                 raise RuntimeError(str(response_data["error"])[:300])
                             reply_text += ((response_data.get("choices") or [{}])[0].get("delta") or {}).get("content") or ""
-                            stream_text = "\n".join(x for x in (decode_line(l, False) for l in
+                            stream_text = "\n".join(x for x in (decode_line(l, False, 0.0 if is_record_mode else float(intox.get("dose", tongue_dose))) for l in
                                 [l for l in reply_text.splitlines()
                                  if not parse_tool_line(l) and not is_more_marker(l)]) if x)
                             if not is_record_mode and (is_degenerate(reply_text) or find_loop_cut(reply_text) is not None):
@@ -1295,10 +1297,16 @@ class VeilHandler(BaseHTTPRequestHandler):
                         if cut is not None and cut >= 12:
                             reply_text = " ".join(reply_text.split()[:cut])
                             reply = "\n".join(l for l in reply_text.splitlines() if not parse_tool_line(l))
-                            stream_text = "\n".join(x for x in (decode_line(l, False) for l in
+                            stream_text = "\n".join(x for x in (decode_line(l, False, 0.0 if is_record_mode else float(intox.get("dose", tongue_dose))) for l in
                                 [l for l in reply_text.splitlines()
                                  if not parse_tool_line(l) and not is_more_marker(l)]) if x)
                             self.send_sse({"∇": (stream_sofar + stream_text), "Ο": reply_text})
+                            try:
+                                urllib.request.urlopen(urllib.request.Request(MINT_URL + "/wear",
+                                    data=json.dumps({"ids": [int(x) for x in encode_text(reply_text)], "amount": 0.02}).encode("utf-8"),
+                                    headers={"Content-Type": "application/json"}), timeout=30)
+                            except Exception:
+                                pass
                             loop = False
                             break
                         if attempt < 2:
@@ -1362,7 +1370,6 @@ class VeilHandler(BaseHTTPRequestHandler):
                         remember_fact(remember_request)
                 if activity_log:
                     record_log(activity_log)
-                    activity_log = []
                 ids = encode_text(reply)
                 update_dose(ids)
 

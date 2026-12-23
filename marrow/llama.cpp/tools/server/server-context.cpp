@@ -1133,6 +1133,7 @@ public:
 
     std::unique_ptr<marrow_engine> marrow_dream; // ⟡0009 somnium — the sleep engine
     std::mutex marrow_step_mu;
+    std::mutex marrow_train_mu;
 
     void marrow_touch() {
         if (marrow_file.empty()) {
@@ -1149,6 +1150,7 @@ public:
 
     bool marrow_train_run(std::vector<llama_token> toks, float reward, float lr,
             int & updated, double & loss, int & steps, std::string & err) {
+        std::lock_guard<std::mutex> lk(marrow_train_mu);
         updated = 0;
         loss    = 0.0;
         steps   = 0;
@@ -1406,7 +1408,7 @@ public:
                 p[t] /= sum;
             }
 
-            const float g = eta * reward;
+            const float g = reward;
             auto add = [&](llama_token id, float c) {
                 if (!vocab->marrow_is_minted(id)) {
                     return;
@@ -1478,10 +1480,10 @@ public:
                 }
             }
             if (!did.empty()) {
+                llama_vocab_marrow_lock(model_tgt);
                 const float * rws = llama_vocab_marrow_rows(model_tgt);
+                std::vector<llama_token> gone;
                 if (rws != nullptr) {
-                    llama_vocab_marrow_lock(model_tgt);
-                    std::vector<llama_token> gone;
                     for (size_t j = 0; j < did.size(); ++j) {
                         const float * tr = rws + (size_t)(did[j] - (llama_token) vocab->n_tokens_base()) * n_embd;
                         const float * br = brows.data() + j * n_embd;
@@ -1495,7 +1497,9 @@ public:
                             gone.push_back(did[j]);
                         }
                     }
-                    llama_vocab_marrow_unlock(model_tgt);
+                }
+                llama_vocab_marrow_unlock(model_tgt);
+                if (rws != nullptr) {
                     for (auto id : gone) {
                         const auto it = std::find(did.begin(), did.end(), id);
                         const size_t j = (size_t)(it - did.begin());
@@ -1510,7 +1514,6 @@ public:
         for (auto & kv : delta) {
             llama_vocab_marrow_dream_apply(model_tgt, kv.first, kv.second.data(), eta, n_embd);
         }
-        llama_vocab_marrow_tick(model_tgt);
         updated = (int) delta.size();
         return true;
     }
@@ -7690,14 +7693,16 @@ void server_routes::init_routes() {
                         g_norms[r0 + x] = std::sqrt(s);
                     }
                 }
+                if (g_norms.size() == n_vocab) {
+                    for (int64_t i = 0; i < n_embd; i++) {
+                        g_mean[i] /= (float) n_vocab;
+                    }
+                }
             }
         }
         if (g_norms.size() != n_vocab) {
             res->error(format_error_response("x norms", ERROR_TYPE_INVALID_REQUEST));
             return res;
-        }
-        for (int64_t i = 0; i < n_embd; i++) {
-            g_mean[i] /= (float) n_vocab;
         }
         // ⟡0008: the tongue's dominant directions. relations concentrate in a
         // few high-variance axes (anisotropy) that drown true echoes; the top
@@ -8100,12 +8105,14 @@ void server_routes::init_routes() {
                 twins.push_back(id);
             }
             if (!twins.empty()) {
-                std::vector<float> brows((size_t) twins.size() * n_embd);
+                std::vector<float> brows;
                 std::vector<llama_token> born;
                 for (size_t j = 0; j < twins.size(); ++j) {
+                    std::vector<float> row((size_t) n_embd);
                     if (llama_vocab_marrow_birth_row(ctx_server.model_tgt, twins[j],
-                            brows.data() + j * n_embd, n_embd)) {
+                            row.data(), n_embd)) {
                         born.push_back(twins[j]);
+                        brows.insert(brows.end(), row.begin(), row.end());
                     }
                 }
                 if (!born.empty()) {
@@ -8217,12 +8224,9 @@ void server_routes::init_routes() {
     this->post_marrow_dream = [this](const server_http_req & req) {
         auto res = create_response();
         const json body = json::parse(req.body);
-        float boost = 0.0f;
         if (body.contains("boost") && body.at("boost").is_number()) {
-            boost = body.at("boost").get<float>();
+            llama_vocab_marrow_dream(std::max(-4.0f, std::min(4.0f, body.at("boost").get<float>())));
         }
-        boost = std::max(-4.0f, std::min(4.0f, boost));
-        llama_vocab_marrow_dream(boost);
         json engine_state;
         if (ctx_server.marrow_dream) {
             marrow_engine_config & c = ctx_server.marrow_dream->config;
@@ -8261,8 +8265,8 @@ void server_routes::init_routes() {
                                 {"last_cycle", ctx_server.marrow_dream->cycle_report()},
                                 {"buffer", ctx_server.marrow_dream->buffer_report()}};
         }
-        res->ok(engine_state.is_null() ? json{{"dreaming", boost}}
-                                       : json{{"dreaming", boost}, {"engine", engine_state}});
+        res->ok(engine_state.is_null() ? json{{"dreaming", llama_vocab_marrow_dreaming()}}
+                                       : json{{"dreaming", llama_vocab_marrow_dreaming()}, {"engine", engine_state}});
         return res;
     };
 

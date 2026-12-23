@@ -2909,7 +2909,7 @@ void llm_graph_input_marrow::set_input(const llama_ubatch * ubatch) {
             const llama_token t = ubatch->token[i];
             int32_t q = (int32_t) (t - n_base);
             if (q < 0 || q >= zero) {
-                q = 0;
+                q = zero;
             }
             bid[i] = t < n_base ? (int32_t) t : 0;
             pid[i] = t < n_base ? zero : q;

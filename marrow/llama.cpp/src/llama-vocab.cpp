@@ -5245,7 +5245,9 @@ bool llama_vocab::impl::marrow_load(const char * path, int64_t n_embd) {
     n_vocab_base = n_base;
     marrow = std::move(rows);
     marrow_birth = std::move(births);
-    marrow_vitals.assign(count, marrow_vital{});
+    if (marrow_vitals.size() != (size_t) count) {
+        marrow_vitals.assign(count, marrow_vital{});
+    }
     marrow_n_embd = embd;
     marrow_count = count;
     marrow_retired_set = std::move(retired);
@@ -5841,6 +5843,10 @@ std::vector<llama_token> llama_vocab::tokenize(
     std::vector<std::pair<llama_token, std::string>> segs;
     if (pimpl->marrow_segment(raw_text, segs)) {
         std::vector<llama_token> out;
+        if (add_special) {
+            auto pre = pimpl->tokenize("", true, parse_special);
+            out.insert(out.end(), pre.begin(), pre.end());
+        }
         for (const auto & [id, plain] : segs) {
             if (id != LLAMA_TOKEN_NULL) {
                 out.push_back(id);

@@ -6,7 +6,11 @@ os.environ.setdefault("MEMBRANE_MODEL",
 spec = importlib.util.spec_from_loader("veil",
     importlib.machinery.SourceFileLoader("veil", os.path.join(REPO_DIR, "veil")))
 v = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(v)
+try:
+    spec.loader.exec_module(v)
+except SystemExit:
+    print("veil is running; stop it first")
+    raise SystemExit(1)
 
 print("tokens loaded:", len(v.TOKENS))
 ids = v.encode_text("the quick brown fox jumps over the lazy dog")
