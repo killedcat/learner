@@ -7,7 +7,7 @@ import os, subprocess, sys, time, urllib.request
 env = dict(os.environ)
 env["MEMBRANE_COWARD"] = env.get("MEMBRANE_COWARD") or "1"
 env.setdefault("DREAM_ENDPOINT", "http://127.0.0.1:8474/v1")
-env.setdefault("DREAM_MODEL", "qwen3:4b")
+env.setdefault("DREAM_MODEL", "qwen3:30b-a3b")
 env.setdefault("MEMBRANE_READER", "http://127.0.0.1:8474")
 env.setdefault("MEMBRANE_NAME", "glimbo")
 
@@ -36,6 +36,14 @@ def alive(port):
             return True
         except Exception:
             return False
+
+def ready(port):
+    # /health answers 503 while the model is still loading; only 200 means he can speak
+    try:
+        urllib.request.urlopen("http://127.0.0.1:" + str(port) + "/health", timeout=2)
+        return True
+    except Exception:
+        return False
 
 if not os.path.isfile(β):
     d = os.path.join(α, "marrow", "build")
@@ -75,4 +83,4 @@ try:
     urllib.request.urlopen(rq, timeout=10)
 except Exception:
     pass
-print("awake" if alive(8477) else "✗")
+print("awake" if ready(8477) else ("waking" if alive(8477) else "✗"))

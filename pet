@@ -24,7 +24,7 @@ FONT_MEDIUM = ("Segoe UI Symbol", 11)
 PET_WIDTH = 400
 PET_HEIGHT = 320
 VESSEL_EXE = os.environ.get("MEMBRANE_SERVER") or os.path.join(REPO_DIR, "marrow", "build", "bin", "llama-server.exe")
-MODEL_PATH = os.environ.get("MEMBRANE_MODEL") or os.path.join(REPO_DIR, "crack", "models", "Qwen3-30B-A3B-Instruct-Q4_K_M.gguf")
+MODEL_PATH = os.environ.get("MEMBRANE_MODEL") or os.path.join(REPO_DIR, "crack", "models", "Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf")
 MMPROJ_PATH = os.environ.get("MEMBRANE_MMPROJ", "")
 SERVICES = {}
 SERVICES_LOCK = threading.Lock()
@@ -48,7 +48,7 @@ SUBSTANCES = {
 
 os.environ.setdefault("DREAM_ROOT", REPO_DIR)
 os.environ.setdefault("DREAM_ENDPOINT", MEMBRANE_URL + "/v1")
-os.environ.setdefault("DREAM_MODEL", "qwen3:4b")
+os.environ.setdefault("DREAM_MODEL", "qwen3:30b-a3b")
 os.environ.setdefault("DREAM_MAX_TOKENS", "4000")
 dream_loader = SourceFileLoader("dream", os.path.join(REPO_DIR, "dream"))
 dream_spec = importlib.util.spec_from_loader("dream", dream_loader)
@@ -223,6 +223,7 @@ class Pet:
         self.bond = int(saved.get("bond", 0))
         self.events = queue.Queue()
         self.awaiting_dream = False
+        self.pending = []
         self.tick_count = 0
         self.anim_time = 0.0
         self.bubble_until = time.time() + 3
@@ -332,14 +333,20 @@ class Pet:
         self.root.focus_set()
 
     def on_submit(self, e=None):
-        if self.awaiting_dream:
-            self.bubble_text = "⌛"
-            self.bubble_until = time.time() + 2
-            return
         text = self.entry.get().strip()
         self.entry.delete(0, "end")
         self.hide_input()
+        self.submit(text)
+
+    def submit(self, text):
         if not text:
+            return
+        if self.awaiting_dream:
+            self.pending.append(text)
+            self.bubble_text = "⌛ ∙ queued (" + str(len(self.pending)) + " waiting)"
+            self.bubble_glyphs = ""
+            self.brain["think"] = False
+            self.bubble_until = time.time() + 4
             return
         self.awaiting_dream = True
         self.resting = False
@@ -350,6 +357,11 @@ class Pet:
         self.bubble_until = time.time() + 900
         self.offer(text)
         threading.Thread(target=dream_turn_worker, args=(self.events, text), daemon=True).start()
+
+    def launch_pending(self):
+        if self.awaiting_dream or not self.pending:
+            return
+        self.submit(self.pending.pop(0))
 
     def show_menu(self, e):
         menu = tk.Menu(self.root, tearoff=0, bg=COLOR_PANEL, fg=COLOR_FOREGROUND, activebackground="#2a2136",
@@ -441,6 +453,7 @@ class Pet:
         annihilate_all()
         self.energy = 1.0
         self.bond = 0
+        self.pending = []
         for k, v in {"next": time.time() + 12, "busy": False, "seeds": [], "last": "",
                      "heat": 0.0, "feed": [], "beats": 0, "muse": False, "raw": None,
                      "touch": 0.0, "sleeping": False, "sleep_at": time.time() + SLEEP_INTERVAL,
@@ -492,6 +505,7 @@ class Pet:
                 self.energy = min(1.0, self.energy + 0.05)
                 self.sparkle()
                 self.persist_vitals()
+                self.launch_pending()
             elif message[0] == "✗":
                 self.bubble_text = "✗ ∙ " + message[1]
                 self.brain["think"] = False
@@ -503,6 +517,7 @@ class Pet:
                         f.write(time.strftime("%H:%M:%S ") + str(message[1])[:300] + "\n")
                 except OSError:
                     pass
+                self.launch_pending()
             elif message[0] == "⋯0":
                 self.brain["raw"] = None
                 if not self.bubble_text and (message[1] or message[2]):
@@ -1048,6 +1063,7 @@ class Pet:
             self.awaiting_dream = False
             self.bubble_text = "✗ ∙ ⌛"
             self.bubble_until = time.time() + 6
+            self.launch_pending()
         if time.time() > self.next_muse_time:
             self.muse()
             self.next_muse_time = time.time() + random.uniform(120, 420)

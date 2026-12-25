@@ -1,0 +1,9 @@
+#!/bin/sh
+# stay: keep glimbo alive in the dark. attach with ./leash.
+cd "$(dirname "$0")" || exit 1
+if pgrep -f "python3 -X utf8 pet_headless" > /dev/null 2>&1; then
+    echo "⌇ he is already awake, tethered on 127.0.0.1:8479 ∙ attach with ./leash"
+else
+    setsid nohup python3 -X utf8 pet_headless < /dev/null >> glimbo.log 2>&1 &
+    echo "⌇ waking him ∙ ./leash in a moment ∙ his night is glimbo.log"
+fi

@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+# the leash: a detachable interface to a running glimbo.
+# attach with ./leash, let go with ctrl+q or /detach. he stays where he is.
+# --plain for a dumb terminal (no curses), just a stream you can type into.
+import curses, json, math, os, queue, socket, sys, threading, time
+
+CTRL_HOST = "127.0.0.1"
+CTRL_PORT = int(os.environ.get("MEMBRANE_CTRL", "8479"))
+MOODS = ("neutral", "happy", "sad", "angry", "curious", "smug", "scared", "sleepy")
+
+class Link:
+    def __init__(self):
+        self.sock = socket.create_connection((CTRL_HOST, CTRL_PORT), timeout=5)
+        self.sock.settimeout(None)
+        self.inbox = queue.Queue()
+        self.state = {}
+        self.alive = True
+        threading.Thread(target=self.reader, daemon=True).start()
+        self.poll_state()
+
+    def reader(self):
+        buf = b""
+        try:
+            while self.alive:
+                data = self.sock.recv(4096)
+                if not data:
+                    break
+                buf += data
+                while b"\n" in buf:
+                    raw, buf = buf.split(b"\n", 1)
+                    line = raw.decode("utf-8", "replace")
+                    if line.startswith("\x01"):
+                        payload = line[1:]
+                        if payload.startswith("hist"):
+                            self.inbox.put(("hist", payload[4:]))
+                        elif payload == "partend":
+                            self.inbox.put(("partend", None))
+                        elif payload.startswith("part"):
+                            self.inbox.put(("part", payload[4:]))
+                        elif payload == "ready":
+                            self.inbox.put(("ready", None))
+                        elif payload.startswith("{"):
+                            try:
+                                self.inbox.put(("state", json.loads(payload)))
+                            except ValueError:
+                                pass
+                    elif line:
+                        self.inbox.put(("line", line))
+        except OSError:
+            pass
+        self.inbox.put(("dead", None))
+
+    def poll_state(self):
+        try:
+            self.sock.sendall(b"\x01state\n")
+        except OSError:
+            self.inbox.put(("dead", None))
+
+    def send(self, text):
+        try:
+            self.sock.sendall(text.encode("utf-8") + b"\n")
+        except OSError:
+            self.inbox.put(("dead", None))
+
+    def close(self):
+        self.alive = False
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+# ---------------------------------------------------------------- the body
+
+def face_of(state, t):
+    if state.get("ko"):
+        return "ko"
+    if state.get("sleeping") or state.get("resting") or state.get("sleepy", 0) > 0.7:
+        return "sleepy"
+    if state.get("awaiting"):
+        return "awaiting"
+    if state.get("busy"):
+        return "thoughtful"
+    if state.get("face"):
+        return state["face"]
+    if state.get("intox", 0) > 0:
+        return "intox"
+    if state.get("heat", 0) > 0.4:
+        return "happy"
+    return "neutral"
+
+def pet_art(state, t):
+    # returns list of (line, highlight) tuples. 7 chars wide body.
+    mood = face_of(state, t)
+    bob = int(abs(math.sin(t * 1.4)) * 2 + 0.5) if not state.get("sleeping") else 0
+    blink = (t % 6) < 0.25
+    lines = []
+    pad = " " * 4
+    glyphs = {"neutral": "∿", "happy": "∿", "sad": "∿", "angry": "∿", "curious": "∿",
+              "smug": "∿", "scared": "∿", "sleepy": "⌛", "ko": "✗", "awaiting": "⌛",
+              "thoughtful": "⋯", "intox": "⁂"}
+    top = glyphs.get(mood, "∿")
+    zs = ""
+    if mood == "sleepy" or state.get("sleeping"):
+        k = int(t * 2) % 3
+        zs = " " + "z z"[:1 + k]
+    lines.append((pad + "  " + top + zs, 1))
+    lines.append((pad + "  |", 0))
+    eyes, mouth = "•", "‿"
+    if mood == "sleepy" or state.get("sleeping"):
+        eyes, mouth = "—", "⌄"
+    elif mood == "happy":
+        eyes, mouth = "^", "◡"
+    elif mood == "smug":
+        eyes, mouth = "¬", "‿"
+    elif mood == "sad":
+        eyes, mouth = "•", "︵"
+    elif mood == "angry":
+        eyes, mouth = "＞", "—"
+    elif mood == "curious":
+        eyes, mouth = "o", "o"
+    elif mood == "scared":
+        eyes, mouth = "O", "O"
+    elif mood == "ko":
+        eyes, mouth = "X", "·"
+    elif mood == "thoughtful":
+        eyes, mouth = "•", "·"
+    elif mood == "awaiting":
+        eyes, mouth = "•", "⌄"
+    elif mood == "intox":
+        eyes, mouth = "@", "◦"
+    if blink and eyes not in ("X", "—", "^"):
+        eyes = "–"
+    bob_str = " " * bob
+    lines.append((bob_str + "  ╭─────╮", 0))
+    lines.append((bob_str + "  │     │", 0))
+    lines.append((bob_str + "  │ " + eyes[0] + " " + eyes[-1] + " │", 0))
+    lines.append((bob_str + "  │  " + mouth + "  │", 0))
+    lines.append((bob_str + "  ╰─────╯", 0))
+    legs = " ╭───╮╭───╮" if int(t * 3) % 2 else " ╭───╮ ╭──╮"
+    lines.append((bob_str + legs, 0))
+    lines.append((bob_str + " ╰───╯╰───╯", 0))
+    if state.get("busy"):
+        lines.insert(0, (pad + "      ○ ○ ○", 2))
+    if state.get("intox", 0) > 0:
+        lines.append(("  (the room leans)", 2))
+    return lines
+
+def status_text(state):
+    if not state:
+        return "∅ no signal yet"
+    bar_n = 10
+    energy = state.get("energy", 0)
+    bar = "█" * int(round(energy * bar_n)) + "░" * (bar_n - int(round(energy * bar_n)))
+    mood = face_of(state, 0)
+    up = lambda p: "↑" if state.get(p) else "↓"
+    return ("∅ energy " + bar + " " + str(int(energy * 100)) + "%"
+            + " ∙ bond " + str(state.get("bond", 0)) + " ∙ beats " + str(state.get("beats", 0))
+            + " ∙ sleepy " + str(int(state.get("sleepy", 0) * 100)) + "%"
+            + " ∙ " + mood + " ∙ vessel " + up("vessel") + " ∙ veil " + up("veil"))
+
+# ---------------------------------------------------------------- curses ui
+
+WRAP_CACHE = {}
+
+def wrapped(line, width):
+    if width < 8:
+        return [line]
+    key = (line, width)
+    if key not in WRAP_CACHE:
+        out = []
+        cur = line
+        while len(cur) > width:
+            cut = cur.rfind(" ", 0, width)
+            if cut <= 0:
+                cut = width
+            out.append(cur[:cut])
+            cur = cur[cut:].lstrip() if cur[cut:cut + 1] == " " else cur[cut:]
+        out.append(cur)
+        WRAP_CACHE[key] = out
+        if len(WRAP_CACHE) > 8000:
+            WRAP_CACHE.clear()
+    return WRAP_CACHE[key]
+
+class UI:
+    def __init__(self, stdscr, link, plain=False):
+        self.stdscr = stdscr
+        self.link = link
+        self.lines = []
+        self.partial = ""      # text still being streamed, one growing line
+        self.offset = 0        # lines scrolled back from the bottom; 0 = follow
+        self.input = ""
+        self.dead = False
+        self.state_poll = 0.0
+        curses.start_color()
+        curses.use_default_colors()
+        curses.init_pair(1, curses.COLOR_YELLOW, -1)
+        curses.init_pair(2, curses.COLOR_CYAN, -1)
+        curses.init_pair(3, curses.COLOR_GREEN, -1)
+        curses.init_pair(4, curses.COLOR_RED, -1)
+        curses.init_pair(5, curses.COLOR_MAGENTA, -1)
+        stdscr.nodelay(True)
+        stdscr.timeout(120)
+        stdscr.keypad(True)
+        try:
+            curses.mousemask(curses.BUTTON4_PRESSED | curses.BUTTON5_PRESSED)
+        except curses.error:
+            pass
+        self.loop()
+
+    def push_line(self, line):
+        self.lines.append(line)
+        if len(self.lines) > 3000:
+            self.lines = self.lines[-2500:]
+
+    def scroll(self, step):
+        self.offset = max(0, self.offset + step)
+
+    def loop(self):
+        while not self.dead:
+            t = time.time()
+            changed = False
+            while True:
+                try:
+                    kind, payload = self.link.inbox.get_nowait()
+                except queue.Empty:
+                    break
+                if kind in ("line", "hist"):
+                    self.push_line(payload)
+                    if self.partial:
+                        self.partial = ""
+                    changed = True
+                elif kind == "part":
+                    self.partial = (self.partial + payload)[-4000:]
+                    changed = True
+                elif kind == "partend":
+                    if self.partial.strip():
+                        self.push_line(self.partial)
+                    self.partial = ""
+                    changed = True
+                elif kind == "state":
+                    self.link.state = payload or self.link.state
+                elif kind == "dead":
+                    self.dead = True
+                    self.push_line("⌇ the leash went slack. he is still out there. press q to let go of the window.")
+                    changed = True
+            if t > self.state_poll:
+                self.state_poll = t + 2.0
+                self.link.poll_state()
+            self.handle_input()
+            self.draw(t)
+            time.sleep(0.02)
+
+    def handle_input(self):
+        try:
+            key = self.stdscr.getch()
+        except curses.error:
+            return
+        if key == -1:
+            return
+        h, w = self.stdscr.getmaxyx()
+        if key in (curses.KEY_PPAGE,):
+            self.scroll(10)
+        elif key in (curses.KEY_NPAGE,):
+            self.scroll(-10)
+        elif key in (curses.KEY_HOME,):
+            self.offset = 10 ** 9   # the very top; draw clamps it
+        elif key in (curses.KEY_END,):
+            self.offset = 0         # back to following the bottom
+        elif key == curses.KEY_MOUSE:
+            try:
+                _, _, _, _, bstate = curses.getmouse()
+                if bstate & curses.BUTTON4_PRESSED:
+                    self.scroll(3)
+                elif bstate & curses.BUTTON5_PRESSED:
+                    self.scroll(-3)
+            except curses.error:
+                pass
+        elif key in (26, 17, 5):          # ctrl+q / ctrl+d-ish detach
+            self.dead = True
+        elif key in (27,):
+            if self.input:
+                self.input = ""
+            else:
+                self.dead = True
+        elif key in (curses.KEY_BACKSPACE, 8, 127):
+            self.input = self.input[:-1]
+        elif key in (10, 13, curses.KEY_ENTER):
+            text = self.input.strip()
+            self.input = ""
+            if text == "/detach":
+                self.dead = True
+            elif text:
+                self.link.send(text)
+        elif key == curses.KEY_RESIZE:
+            pass
+        elif 32 <= key < 127 or key > 160:
+            if len(self.input) < w - 6:
+                try:
+                    self.input += chr(key)
+                except ValueError:
+                    pass
+
+    def draw(self, t):
+        stdscr = self.stdscr
+        stdscr.erase()
+        h, w = stdscr.getmaxyx()
+        gold = curses.color_pair(1)
+        dim = curses.A_DIM
+        pet_w = 20
+        pet_h = 14
+        show_pet = w >= 62 and h >= 20
+        log_w = w - pet_w if show_pet else w
+        log_h = h - 3
+        # log pane
+        disp = []
+        for line in self.lines:
+            disp.extend(wrapped(line, log_w - 1))
+        if self.offset == 0 and self.partial:
+            disp.extend(wrapped(self.partial, log_w - 1))   # live streaming line
+        follow = self.offset == 0
+        total = len(disp)
+        visible = log_h - 1
+        self.offset = min(self.offset, max(0, total - visible))
+        start = max(0, total - visible - self.offset)
+        for i, dline in enumerate(disp[start:start + visible]):
+            attr = gold if "⌇" in dline else (curses.A_BOLD if "✗" in dline else curses.A_NORMAL)
+            try:
+                stdscr.addnstr(i, 0, dline, log_w - 1, attr)
+            except curses.error:
+                pass
+        if not follow and start > 0:
+            stdscr.addnstr(0, log_w - 12, "· ↑ scrollback", 14, dim)
+        # pet panel
+        if show_pet:
+            box_x = w - pet_w
+            stdscr.vline(0, box_x, curses.ACS_VLINE, h - 3)
+            art = pet_art(self.link.state, t)
+            y = 2
+            for text, hl in art:
+                if y >= pet_h + 1:
+                    break
+                try:
+                    stdscr.addnstr(y, box_x + 3, text, pet_w - 4,
+                                   gold if hl == 1 else (curses.color_pair(2) if hl == 2 else 0))
+                except curses.error:
+                    pass
+                y += 1
+            name = (self.link.state.get("name") or "glimbo")
+            stdscr.addnstr(0, box_x + 1, " " + name + " ", pet_w - 2, curses.A_BOLD)
+            seeds = self.link.state.get("seeds") or []
+            sy = pet_h + 2
+            for s in seeds[:3]:
+                if sy >= h - 3:
+                    break
+                stdscr.addnstr(sy, box_x + 1, "· " + s[:pet_w - 4], pet_w - 2, dim)
+                sy += 1
+        # status + input
+        status = status_text(self.link.state)
+        try:
+            stdscr.addnstr(h - 3, 0, status[:w - 1], w - 1, curses.color_pair(3) | curses.A_REVERSE)
+        except curses.error:
+            pass
+        hint = "enter send ∙ pgup/pgdn scroll ∙ ctrl+q detach ∙ /help pet"
+        stdscr.addnstr(h - 2, 2, "› " + self.input, w - 4, gold)
+        stdscr.addnstr(h - 1, 0, hint[:w - 1], w - 1, dim)
+        try:
+            curses.curs_set(1 if (int(t * 2) % 2) else 0)
+        except curses.error:
+            pass
+        stdscr.move(h - 2, 2 + min(len(self.input), w - 5))
+        stdscr.refresh()
+
+def plain_mode(link):
+    stop = threading.Event()
+    def printer():
+        while not stop.is_set():
+            try:
+                kind, payload = link.inbox.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if kind in ("line", "hist"):
+                print(payload, flush=True)
+            elif kind == "part":
+                print(payload, end="", flush=True)
+            elif kind == "partend":
+                print(flush=True)
+            elif kind == "state":
+                link.state = payload or link.state
+            elif kind == "dead":
+                print("⌇ the leash went slack.", flush=True)
+                stop.set()
+    threading.Thread(target=printer, daemon=True).start()
+    try:
+        for raw in sys.stdin:
+            line = raw.rstrip("\n")
+            if line.strip() in ("/detach",):
+                break
+            if line.strip():
+                link.send(line)
+    except (KeyboardInterrupt, OSError):
+        pass
+    time.sleep(0.5)
+    while True:
+        try:
+            kind, payload = link.inbox.get_nowait()
+        except queue.Empty:
+            break
+        if kind in ("line", "hist"):
+            print(payload, flush=True)
+        elif kind == "part":
+            print(payload, end="", flush=True)
+        elif kind == "partend":
+            print(flush=True)
+    stop.set()
+    link.close()
+
+def main():
+    plain = "--plain" in sys.argv
+    try:
+        link = Link()
+    except OSError as err:
+        print("✗ no glimbo on " + CTRL_HOST + ":" + str(CTRL_PORT) + " (" + repr(err) + ")")
+        print("⌇ start him first: python3 pet_headless   (rot remembers)")
+        return 1
+    if plain or not sys.stdin.isatty():
+        print("⌇ attached in plain mode. /detach to let go.", flush=True)
+        plain_mode(link)
+        return 0
+    code = curses.wrapper(lambda stdscr: UI(stdscr, link))
+    link.close()
+    return code
+
+if __name__ == "__main__":
+    sys.exit(main())

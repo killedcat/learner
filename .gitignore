@@ -13,6 +13,7 @@ slop/
 *.marrow
 
 gloss.coins
+glimbo.log
 tokens_new/
 .fila.db/
 AGENTS.md

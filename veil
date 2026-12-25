@@ -2,18 +2,22 @@
 import importlib.util, base64, hashlib, json, os, re, random, subprocess, sys, threading, time, traceback, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import ctypes
-_kernel32 = ctypes.windll.kernel32
-_kernel32.CreateMutexW(None, True, "glimbo_veil")
-if ctypes.GetLastError() == 183:
-    raise SystemExit
+try:
+    import ctypes
+    _kernel32 = ctypes.windll.kernel32
+    _kernel32.CreateMutexW(None, True, "glimbo_veil")
+    if ctypes.GetLastError() == 183:
+        raise SystemExit
+except (ImportError, AttributeError, OSError):
+    pass
 from importlib.machinery import SourceFileLoader
 
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 PORT = int(os.environ.get("MEMBRANE_PORT", "8474"))
 UPSTREAM_URL = os.environ.get("MEMBRANE_UPSTREAM", "http://127.0.0.1:8477/v1")
 MODEL_PATH = os.environ.get("MEMBRANE_MODEL") or os.path.join(REPO_DIR, "crack", "models", "Qwen3-4B-Instruct-Q4_K_M.gguf")
-DEFAULT_TEMP = os.environ.get("MEMBRANE_TEMP", "1.0")
+DEFAULT_TEMP = os.environ.get("MEMBRANE_TEMP", "1.1")
+MIN_TEMP = float(os.environ.get("MEMBRANE_MIN_TEMP", "0.8"))
 VEIL_STATE_PATH = os.path.join(REPO_DIR, "rot", ".veil")
 MEMORY_PATH = os.path.join(REPO_DIR, "rot", ".memory")
 MEMORY_LOCK = threading.RLock()
@@ -847,8 +851,9 @@ def run_tool(act, veil_state, ids, shots=None, novel_sink=None):
             except Exception as error:
                 text = "✗ " + repr(error)[:150]
             try:
-                os.startfile(url)
-                time.sleep(1.5)
+                if hasattr(os, "startfile"):
+                    os.startfile(url)
+                    time.sleep(1.5)
             except OSError:
                 pass
             return dedupe_result("result: " + text, novel_sink, url)
@@ -991,11 +996,11 @@ class VeilHandler(BaseHTTPRequestHandler):
                                          "repeat_penalty": 1.18,
                                          "presence_penalty": 0.55,
                                      "frequency_penalty": 0.3,
-                                     "extra_params": {"dry_multiplier": 0.8, "dry_base": 1.75,
-                                                      "dry_allowed_length": 2,
-                                                      "xtc_probability": float(intox.get("xtc", 0.35)),
-                                                      "xtc_threshold": 0.1,
-                                                      "min_p": float(intox.get("minp", 0.05))},
+                                     "dry_multiplier": 0.8, "dry_base": 1.75,
+                                     "dry_allowed_length": 2,
+                                     "xtc_probability": float(intox.get("xtc", 0.35)),
+                                     "xtc_threshold": 0.1,
+                                     "min_p": float(intox.get("minp", 0.05)),
                                          "max_tokens": min(300, MAX_TOKENS, int(request_data.get("max_tokens") or 300))}).encode("utf-8")
                         _up = os.environ.get("MEMBRANE_UPSTREAM", "http://127.0.0.1:8477/v1")
                         request = urllib.request.Request(_up.rstrip("/") + "/chat/completions",
@@ -1075,16 +1080,16 @@ class VeilHandler(BaseHTTPRequestHandler):
                         user_content = context
                     upstream_body = json.dumps({"model": "qwen3:4b-instruct",
                                      "messages": [{"role": "system", "content": SYSTEM_TOOLS_TEXT.strip()}, {"role": "user", "content": user_content}],
-                                     "temperature": float(intox.get("temp", DEFAULT_TEMP)),
+                                     "temperature": max(MIN_TEMP, float(intox.get("temp", DEFAULT_TEMP))),
                                      "repeat_penalty": float(intox.get("rep", 1.18 + 0.12*attempt)),
                                      "presence_penalty": 0.55,
                                      "frequency_penalty": 0.3,
-                                     "extra_params": {"dry_multiplier": 0.8, "dry_base": 1.75,
-                                                      "dry_allowed_length": 2,
-                                                      "xtc_probability": float(intox.get("xtc", 0.35)),
-                                                      "xtc_threshold": 0.1,
-                                                      "min_p": float(intox.get("minp", 0.05))},
-                     "max_tokens": max_tokens}).encode("utf-8")
+                                     "dry_multiplier": 0.8, "dry_base": 1.75,
+                                     "dry_allowed_length": 2,
+                                     "xtc_probability": float(intox.get("xtc", 0.35)),
+                                     "xtc_threshold": 0.1,
+                                     "min_p": float(intox.get("minp", 0.05)),
+                                     "max_tokens": max_tokens}).encode("utf-8")
                     image_b64 = None
                     request = urllib.request.Request(UPSTREAM_URL.rstrip("/") + "/chat/completions", data=upstream_body,
                                                 headers={"Content-Type": "application/json"})
@@ -1252,15 +1257,15 @@ class VeilHandler(BaseHTTPRequestHandler):
                         user_content = context
                     upstream_body = json.dumps({"model": "qwen3:4b-instruct",
                                      "messages": [{"role": "system", "content": SYSTEM_TOOLS_TEXT.strip()}, {"role": "user", "content": user_content}],
-                                     "temperature": float(intox.get("temp", DEFAULT_TEMP)),
+                                     "temperature": max(MIN_TEMP, float(intox.get("temp", DEFAULT_TEMP))),
                                      "repeat_penalty": float(intox.get("rep", 1.18 + 0.12*attempt)),
                                      "presence_penalty": 0.55,
                                      "frequency_penalty": 0.3,
-                                     "extra_params": {"dry_multiplier": 0.8, "dry_base": 1.75,
-                                                      "dry_allowed_length": 2,
-                                                      "xtc_probability": float(intox.get("xtc", 0.35)),
-                                                      "xtc_threshold": 0.1,
-                                                      "min_p": float(intox.get("minp", 0.05))},
+                                     "dry_multiplier": 0.8, "dry_base": 1.75,
+                                     "dry_allowed_length": 2,
+                                     "xtc_probability": float(intox.get("xtc", 0.35)),
+                                     "xtc_threshold": 0.1,
+                                     "min_p": float(intox.get("minp", 0.05)),
                                      "max_tokens": max_tokens,
                                      "stream": True}).encode("utf-8")
                     image_b64 = None

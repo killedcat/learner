@@ -1,0 +1,922 @@
+
+# headless glimbo: the same creature as `pet`, minus the desktop.
+# the tkinter window is replaced by stdout/stdin: he talks to you in the log,
+# and you can talk to him by typing a line and pressing enter.
+import collections, importlib.util, json, math, os, queue, random, re, shutil, socket, subprocess, sys, threading, time, urllib.request
+from importlib.machinery import SourceFileLoader
+
+REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+VITALS_PATH = os.path.join(REPO_DIR, "rot", ".pet")
+MEMBRANE_URL = os.environ.get("MEMBRANE_MEMBRANE", "http://127.0.0.1:8474").rstrip("/")
+GLASS_URL = os.environ.get("MEMBRANE_GLASS", "http://127.0.0.1:8476").rstrip("/")
+MOODS = ("neutral", "happy", "sad", "angry", "curious", "smug", "scared", "sleepy")
+VESSEL_EXE = os.environ.get("MEMBRANE_SERVER") or os.path.join(REPO_DIR, "marrow", "build", "bin", "llama-server")
+MODEL_PATH = os.environ.get("MEMBRANE_MODEL") or os.path.join(REPO_DIR, "crack", "models", "Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf")
+MMPROJ_PATH = os.environ.get("MEMBRANE_MMPROJ", "")
+SERVICES = {}
+SERVICES_LOCK = threading.Lock()
+VESSEL_URL = os.environ.get("MEMBRANE_VESSEL", "http://127.0.0.1:8477").rstrip("/")
+SLEEP_INTERVAL = float(os.environ.get("MEMBRANE_SLEEP", "2700"))
+SOLILOQUY_INTERVAL = float(os.environ.get("MEMBRANE_SOLILOQUY", "3600"))
+CONTEXT_SIZE = int(os.environ.get("MEMBRANE_CTX", "8192"))
+DREAM_DEADLINE = float(os.environ.get("MEMBRANE_DREAM_DEADLINE", "1800"))
+TEMPLATE_PATH = os.environ.get("MEMBRANE_TEMPLATE") or (
+    os.path.join(REPO_DIR, "crack", "rwkv.jinja") if "rwkv" in os.path.basename(MODEL_PATH).lower() else "")
+SUBSTANCES = {
+    "warm":      {"temp": 1.3, "dose": 0.55},
+    "flat":      {"temp": 0.75, "minp": 0.2},
+    "noisy":     {"temp": 1.5, "xtc": 0.8},
+    "brief":     {"temp": 0.8, "len": 220},
+    "nonrepeat": {"rep": 1.45},
+    "focused":   {"temp": 0.35, "minp": 0.02},
+    "tongue":    {"tongue": True, "temp": 1.0},
+}
+LOG_LOCK = threading.Lock()
+CTRL_PORT = int(os.environ.get("MEMBRANE_CTRL", "8479"))
+CTRL_CLIENTS = set()
+CTRL_LOCK = threading.Lock()
+SEND_LOCK = threading.Lock()
+BACKBUFFER = collections.deque(maxlen=600)
+
+os.environ.setdefault("DREAM_ROOT", REPO_DIR)
+os.environ.setdefault("DREAM_ENDPOINT", MEMBRANE_URL + "/v1")
+os.environ.setdefault("DREAM_MODEL", "qwen3:30b-a3b")
+os.environ.setdefault("DREAM_MAX_TOKENS", "4000")
+dream_loader = SourceFileLoader("dream", os.path.join(REPO_DIR, "dream"))
+dream_spec = importlib.util.spec_from_loader("dream", dream_loader)
+dream_module = importlib.util.module_from_spec(dream_spec)
+dream_loader.exec_module(dream_module)
+ruminate_loader = SourceFileLoader("ruminate", os.path.join(REPO_DIR, "ruminate"))
+ruminate_spec = importlib.util.spec_from_loader("ruminate", ruminate_loader)
+ruminate_module = importlib.util.module_from_spec(ruminate_spec)
+ruminate_loader.exec_module(ruminate_module)
+
+STOP = threading.Event()
+
+STREAM = {"open": False, "stamp": "", "text": "", "sent": "", "last": 0.0}
+
+def broadcast(raw):
+    for conn in list(CTRL_CLIENTS):
+        try:
+            with SEND_LOCK:
+                conn.sendall((raw + "\n").encode("utf-8"))
+        except OSError:
+            CTRL_CLIENTS.discard(conn)
+
+def close_stream_locked():
+    # finish an in-progress streaming line: flush the tail to leashes,
+    # write the newline, and remember the complete line for history.
+    if not STREAM["open"]:
+        return
+    STREAM["open"] = False
+    pending = STREAM["text"][len(STREAM["sent"]):]
+    if pending.strip():
+        broadcast("\x01part" + pending.replace("\n", " "))
+        STREAM["sent"] = STREAM["text"]
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+    broadcast("\x01partend")
+    if STREAM["text"].strip():
+        BACKBUFFER.append(STREAM["stamp"] + STREAM["text"].replace("\n", " "))
+    STREAM["text"] = ""
+    STREAM["sent"] = ""
+
+def say(text, glyphs=""):
+    line = time.strftime("[%H:%M:%S] ")
+    if text:
+        line += str(text).replace("\n", "\n            ")
+    if glyphs:
+        line += "\n            ⌇ " + str(glyphs).replace("\n", " ∙ ")
+    with LOG_LOCK:
+        close_stream_locked()
+        print(line, flush=True)
+        BACKBUFFER.append(line)
+        broadcast(line)
+
+def say_stream(text, done=False):
+    # he appends each partial onto the same line while he is speaking,
+    # one growing line per utterance instead of one line per token.
+    with LOG_LOCK:
+        if not STREAM["open"]:
+            STREAM["open"] = True
+            STREAM["text"] = ""
+            STREAM["sent"] = ""
+            STREAM["stamp"] = time.strftime("[%H:%M:%S] ")
+            sys.stdout.write(STREAM["stamp"])
+        new = str(text)
+        if new.startswith(STREAM["text"]):
+            delta = new[len(STREAM["text"]):]
+        else:
+            delta = (" " if STREAM["text"] else "") + new
+        STREAM["text"] += delta
+        if delta:
+            sys.stdout.write(delta.replace("\n", " "))
+        pending = STREAM["text"][len(STREAM["sent"]):]
+        now = time.time()
+        if pending.strip() and (done or now - STREAM["last"] > 0.2):
+            broadcast("\x01part" + pending.replace("\n", " "))
+            STREAM["sent"] = STREAM["text"]
+            STREAM["last"] = now
+        sys.stdout.flush()
+        if done:
+            close_stream_locked()
+
+def port_open(port):
+    s = socket.socket()
+    s.settimeout(0.4)
+    try:
+        s.connect(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+def vessel_ready(port=8477):
+    # the vessel binds its port before the model finishes loading and answers
+    # 503 on every completion endpoint until then, so only a 200 on /health
+    # means he can actually speak.
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:" + str(port) + "/health", timeout=2) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+def ensure_services():
+    with SERVICES_LOCK:
+        for name in list(SERVICES):
+            if SERVICES[name].poll() is not None:
+                del SERVICES[name]
+        if not port_open(8477) and "vessel" not in SERVICES:
+            cmd = [VESSEL_EXE, "--host", "127.0.0.1", "--port", "8477", "-m", MODEL_PATH,
+                 "-c", str(CONTEXT_SIZE), "-t", "8", "--no-warmup", "--reasoning-budget", "0"]
+            try:
+                big = os.path.getsize(MODEL_PATH) > 12 * 1024 ** 3
+            except OSError:
+                big = False
+            cmd += ["-dev", "none", "-ngl", "0"] if big else ["-fit", "on"]
+            cmd += os.environ.get("MEMBRANE_ARGS", "").split()
+            if TEMPLATE_PATH:
+                cmd += ["--chat-template-file", TEMPLATE_PATH]
+            if MMPROJ_PATH:
+                cmd += ["--mmproj", MMPROJ_PATH, "--no-mmproj-offload"]
+            try:
+                SERVICES["vessel"] = subprocess.Popen(cmd)
+                say("⌁ vessel waking: " + os.path.basename(MODEL_PATH))
+            except OSError as err:
+                say("✗ vessel refused: " + repr(err)[:120])
+        if not port_open(8474) and "veil" not in SERVICES:
+            env = dict(os.environ)
+            env.update({"MEMBRANE_MODEL": MODEL_PATH,
+                      "MEMBRANE_CTX": str(CONTEXT_SIZE),
+                      "MEMBRANE_UPSTREAM": "http://127.0.0.1:8477/v1",
+                      "MEMBRANE_STEP": "http://127.0.0.1:8477",
+                      "MEMBRANE_MINT": "http://127.0.0.1:8477",
+                      "MEMBRANE_WAKE_RATE": "0.15",
+                      "MEMBRANE_TONGUE_DOSE": "0.30",
+                      "MEMBRANE_MARROW_ETA": "0.02",
+                      "MEMBRANE_HEARTBEAT": "120",
+                      "MEMBRANE_PORT": "8474"})
+            if MMPROJ_PATH:
+                env["MEMBRANE_EYES"] = "1"
+            gguf_py = os.path.join(REPO_DIR, "marrow", "llama.cpp", "gguf-py")
+            if os.path.isdir(gguf_py):
+                env["PYTHONPATH"] = gguf_py + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+            try:
+                SERVICES["veil"] = subprocess.Popen([sys.executable, "-X", "utf8", os.path.join(REPO_DIR, "veil")],
+                                             env=env)
+                say("⌁ veil waking")
+            except OSError as err:
+                say("✗ veil refused: " + repr(err)[:120])
+
+def repetition_ratio(s):
+    cs = re.findall(r"∙[⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇]{5}", str(s))
+    if len(cs) < 8:
+        return 0.0
+    return max(cs.count(x) for x in set(cs)) / len(cs)
+
+def stop_services():
+    with SERVICES_LOCK:
+        procs = list(SERVICES.values())
+        SERVICES.clear()
+    for proc in procs:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    for proc in procs:
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+def annihilate_all():
+    stop_services()
+    time.sleep(1)
+    for name in ("rot", "slop", "cell"):
+        dir_path = os.path.join(REPO_DIR, name)
+        os.makedirs(dir_path, exist_ok=True)
+        for name in os.listdir(dir_path):
+            path = os.path.join(dir_path, name)
+            try:
+                if os.path.isdir(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    os.remove(path)
+            except OSError:
+                pass
+    try:
+        with open(os.path.join(REPO_DIR, "gloss.coins"), "w", encoding="utf-8"):
+            pass
+    except OSError:
+        pass
+    ensure_services()
+
+def load_vitals():
+    try:
+        with open(VITALS_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+def save_vitals(data):
+    try:
+        with open(VITALS_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except OSError:
+        pass
+
+def decode_via_membrane(lines, model=True, cap=None):
+    if not lines:
+        return ""
+    try:
+        payload = {"∿": [str(x) for x in lines]}
+        if not model:
+            payload["⋯"] = True
+        if cap:
+            payload["max_tokens"] = int(cap)
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        request = urllib.request.Request(MEMBRANE_URL + "/decode", data=body,
+                                    headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=120) as r:
+            decoded = json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return ""
+    translations = decoded.get("∇") or []
+    if isinstance(translations, str):
+        translations = [translations]
+    return " ".join(re.sub(r"[⟦⟧]", "", str(x)).strip() for x in translations if str(x).strip())
+
+def dream_turn_worker(out_queue, text):
+    def beam(event):
+        v = event.get("∇")
+        if v is not None and str(v).strip():
+            out_queue.put(("∿", " ".join(str(v).split()), str(event.get("Ο") or "")))
+    try:
+        turn_result = dream_module.turn(text, beam)
+    except Exception as event:
+        out_queue.put(("✗", repr(event)[:160]))
+        return
+    if turn_result is None:
+        out_queue.put(("✗", "∅"))
+        return
+    seed, glyph_lines, actions, weather_lines = turn_result
+    lines = glyph_lines + actions
+    fallback = decode_via_membrane(lines, False) if lines else ""
+    out_queue.put(("⊙", fallback, lines))
+
+def state_of(pet):
+    brain = pet.brain
+    intoxication = 0.0
+    try:
+        with open(os.path.join(REPO_DIR, "rot", ".intox"), encoding="utf-8") as f:
+            intoxication = max(0.0, float(json.load(f).get("until", 0)) - time.time())
+    except (OSError, ValueError, TypeError):
+        pass
+    face = None
+    if time.time() < brain.get("face_t", 0):
+        face = brain.get("face")
+    return {"name": os.environ.get("MEMBRANE_NAME", "glimbo"), "energy": round(pet.energy, 3),
+            "bond": pet.bond, "beats": brain.get("beats", 0), "sleepy": round(brain.get("sleepy", 0.0), 3),
+            "heat": round(brain.get("heat", 0.0), 3), "sleeping": bool(brain.get("sleeping")),
+            "ko": bool(brain.get("ko")), "resting": bool(getattr(pet, "resting", False)),
+            "busy": bool(brain.get("busy")), "awaiting": bool(pet.awaiting_dream), "face": face,
+            "intox": round(intoxication, 1), "seeds": list(brain.get("seeds") or [])[:3],
+            "vessel": port_open(8477), "veil": port_open(8474),
+            "ctrl_port": CTRL_PORT, "now": time.time()}
+
+def control_client(conn, pet):
+    with CTRL_LOCK:
+        CTRL_CLIENTS.add(conn)
+    try:
+        with SEND_LOCK:
+            for old in list(BACKBUFFER):
+                conn.sendall(("\x01hist" + old + "\n").encode("utf-8"))
+            conn.sendall(b"\x01ready\n")
+        reader = conn.makefile("r", encoding="utf-8", errors="replace")
+        for line in reader:
+            line = line.rstrip("\n")
+            if not line:
+                continue
+            if line == "\x01state":
+                with SEND_LOCK:
+                    conn.sendall(("\x01" + json.dumps(state_of(pet), ensure_ascii=False) + "\n").encode("utf-8"))
+            elif line in ("\x01ping", "/detach"):
+                break
+            else:
+                try:
+                    pet.handle_command(line)
+                except Exception as err:
+                    say("✗ ∙ " + repr(err)[:120])
+    except (OSError, ValueError):
+        pass
+    finally:
+        with CTRL_LOCK:
+            CTRL_CLIENTS.discard(conn)
+        try:
+            conn.close()
+        except OSError:
+            pass
+        say("⌇ a leash went slack")
+
+def control_server(pet):
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        server.bind(("127.0.0.1", CTRL_PORT))
+    except OSError as err:
+        say("✗ control port " + str(CTRL_PORT) + " refused: " + repr(err)[:100])
+        return
+    server.listen(6)
+    say("⌇ leash tether ready on 127.0.0.1:" + str(CTRL_PORT) + " ∙ run ./leash")
+    while not STOP.is_set():
+        try:
+            server.settimeout(0.5)
+            conn, _ = server.accept()
+            threading.Thread(target=control_client, args=(conn, pet), daemon=True).start()
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+    try:
+        server.close()
+    except OSError:
+        pass
+
+class HeadlessPet:
+    def __init__(self):
+        saved = load_vitals()
+        now = time.time()
+        elapsed = max(0.0, now - float(saved.get("last") or now))
+        self.energy = max(0.0, min(1.0, float(saved.get("energy", 1.0)) - elapsed / 7200.0))
+        self.bond = int(saved.get("bond", 0))
+        self.events = queue.Queue()
+        self.awaiting_dream = False
+        self.pending = []
+        self.tick_count = 0
+        self.next_muse_time = time.time() + random.uniform(60, 180)
+        try:
+            self.photo_mtime = max([os.path.getmtime(os.path.join(REPO_DIR, "slop", f))
+                            for f in os.listdir(os.path.join(REPO_DIR, "slop")) if f.endswith(".png")] or [0.0])
+        except OSError:
+            self.photo_mtime = 0.0
+        self.brain = {"next": time.time() + 12, "busy": False, "seeds": [], "last": "",
+                   "heat": 0.0, "feed": [], "beats": int(saved.get("beats", 0)), "muse": False,
+                   "touch": 0.0, "sleeping": False, "sleep_at": time.time() + SLEEP_INTERVAL,
+                   "sleepy": max(0.0, min(1.0, float(saved.get("sleepy", 0.0)))), "ko": False, "lastraw": "", "raw": None,
+                   "solo_at": time.time() + SOLILOQUY_INTERVAL}
+        ensure_services()
+        say("∅ awake ∙ energy " + str(round(self.energy, 2)) + " ∙ bond " + str(self.bond))
+        say("⌇ talk to him by typing a line. /help for commands.")
+
+    def persist_vitals(self):
+        save_vitals({"energy": round(self.energy, 4), "bond": self.bond,
+            "beats": self.brain["beats"], "sleepy": round(self.brain["sleepy"], 3), "last": time.time()})
+
+    def rest(self):
+        return self.resting or self.energy < 0.12 or self.brain.get("sleeping") or self.brain.get("ko") or self.brain["sleepy"] > 0.7
+
+    def feed(self, e=None):
+        self.energy = min(1.0, self.energy + 0.12)
+        self.bond += 1
+        self.resting = False
+        self.brain["ko"] = False
+        self.brain["touch"] = time.time()
+        self.brain["heat"] = min(1.5, self.brain["heat"] + 0.3)
+        self.brain["next"] = min(self.brain["next"], time.time() + 2)
+        if self.brain["seeds"]:
+            self.offer(" ".join(self.brain["seeds"]))
+        say("⁂ fed ∙ energy " + str(round(self.energy, 2)))
+        self.persist_vitals()
+
+    def toggle_rest(self):
+        self.resting = not getattr(self, "resting", False)
+        say("⌛ resting" if self.resting else "⌁ awake")
+
+    def toggle_knockout(self):
+        self.brain["ko"] = not self.brain.get("ko")
+        self.brain["touch"] = time.time()
+        say("✗ knocked out" if self.brain["ko"] else "⌁ come to")
+
+    def prescribe(self, name):
+        dose = dict(SUBSTANCES.get(name) or {})
+        if not dose:
+            say("✗ no such substance ∙ " + " ∙ ".join(SUBSTANCES))
+            return
+        dose["name"] = name
+        dose["until"] = time.time() + 180
+        try:
+            with open(os.path.join(REPO_DIR, "rot", ".intox"), "w", encoding="utf-8") as f:
+                json.dump(dose, f)
+        except OSError:
+            pass
+        self.brain["touch"] = time.time()
+        say("∿ ∙ " + name)
+
+    def annihilate_state(self):
+        say("✗✗ annihilating. everything he made is gone.")
+        annihilate_all()
+        self.energy = 1.0
+        self.bond = 0
+        self.pending = []
+        self.brain["dream_deadline"] = 0
+        for k, v in {"next": time.time() + 12, "busy": False, "seeds": [], "last": "",
+                     "heat": 0.0, "feed": [], "beats": 0, "muse": False,
+                     "touch": 0.0, "sleeping": False, "sleep_at": time.time() + SLEEP_INTERVAL,
+                     "sleepy": 0.0, "ko": False, "lastraw": "",
+                     "solo_at": time.time() + SOLILOQUY_INTERVAL}.items():
+            self.brain[k] = v
+
+    def drain_queue(self):
+        while True:
+            try:
+                message = self.events.get_nowait()
+            except queue.Empty:
+                return
+            if message[0] == "∿":
+                say_stream(message[1])
+                self.brain["think"] = False
+            elif message[0] == "⊙":
+                with LOG_LOCK:
+                    streamed = STREAM["text"] if STREAM["open"] else ""
+                reply = str(message[1] or "")
+                duplicated = bool(streamed.strip()) and reply.strip() in streamed
+                if duplicated:
+                    with LOG_LOCK:
+                        close_stream_locked()
+                else:
+                    say(reply or "∅", " ".join(message[2])[:160])
+                self.brain["think"] = False
+                self.brain["dream_deadline"] = 0
+                self.awaiting_dream = False
+                self.bond += 1
+                self.energy = min(1.0, self.energy + 0.05)
+                self.persist_vitals()
+                self.launch_pending()
+            elif message[0] == "✗":
+                say("✗ ∙ " + message[1])
+                self.brain["sleepy"] = min(1.0, self.brain["sleepy"] + 0.2)
+                self.brain["dream_deadline"] = 0
+                self.awaiting_dream = False
+                try:
+                    with open(os.path.join(REPO_DIR, "rot", ".errors"), "a", encoding="utf-8") as f:
+                        f.write(time.strftime("%H:%M:%S ") + str(message[1])[:300] + "\n")
+                except OSError:
+                    pass
+                self.launch_pending()
+            elif message[0] == "⋯0":
+                self.brain["raw"] = None
+                if message[1] or message[2]:
+                    thought = "⋯" + (" ∙ " + " ∙ ".join(message[1]) if message[1] else "")
+                    say(thought, message[2].splitlines()[0][:120] if message[2] else "")
+                    self.brain["raw"] = (thought, message[2])
+                    self.brain["think"] = True
+            elif message[0] == "⋯":
+                self.brain["busy"] = False
+                self.brain["beats"] += 1
+                self.brain["seeds"] = message[1]
+                self.brain["last"] = message[2]
+                self.brain["heat"] = max(0.0, self.brain["heat"] - 0.1)
+                self.brain["sleepy"] = min(1.0, self.brain["sleepy"] + 0.03)
+                repeated = bool(message[2]) and message[2] == self.brain.get("lastraw")
+                self.brain["lastraw"] = message[2]
+                if repeated or repetition_ratio(message[2]) > 0.35:
+                    self.brain["sleepy"] = min(1.0, self.brain["sleepy"] + 0.15)
+                self.brain["next"] = time.time() + 6 + 30 * (1 - min(1.0, self.brain["heat"])) + random.uniform(0, 12)
+                self.flush_feed()
+                if message[1] and random.random() < 0.25:
+                    self.offer(" ".join(message[1]))
+                glyphs_first = message[2].splitlines()[0][:120] if message[2] else ""
+                same = self.brain["raw"] is not None and (message[3], glyphs_first) == self.brain["raw"]
+                self.brain["raw"] = None
+                if not same and (message[3] or message[1] or message[2]):
+                    say(message[3] or ("⋯ ∙ " + " ∙ ".join(message[1])), glyphs_first)
+            elif message[0] == "⋯2":
+                self.brain["muse"] = False
+                if message[1]:
+                    say(message[1])
+
+    def offer(self, text):
+        text = str(text).strip()
+        if not text:
+            return
+        self.brain["feed"].append(text[:400])
+        self.brain["heat"] = min(1.5, self.brain["heat"] + 0.2)
+        if not self.brain["busy"]:
+            self.flush_feed()
+
+    def flush_feed(self):
+        if not self.brain["feed"]:
+            return
+        text = " ".join(self.brain["feed"])
+        self.brain["feed"] = []
+        try:
+            ruminate_module.state = ruminate_module.load_state()
+            ruminate_module.track_response(text)
+            ruminate_module.save_state(ruminate_module.state)
+        except Exception:
+            pass
+
+    def maybe_ruminate(self):
+        if self.brain["busy"] or self.awaiting_dream or getattr(self, "resting", False) or self.energy < 0.08 or self.brain.get("sleeping") or self.brain.get("ko"):
+            return
+        if time.time() - self.brain["touch"] < 15:
+            return
+        if time.time() < self.brain["next"]:
+            return
+        self.flush_feed()
+        self.brain["busy"] = True
+        threading.Thread(target=self.ruminate_worker, daemon=True).start()
+
+    def ruminate_worker(self):
+        try:
+            ruminate_module.beat()
+        except Exception:
+            self.events.put(("⋯", [], "", ""))
+            return
+        seeds = list(ruminate_module.shared_state.get("seeds") or [])
+        last = str(ruminate_module.shared_state.get("last") or "")
+        self.events.put(("⋯0", seeds, last))
+        dec = decode_via_membrane(last.splitlines()[:8], True, 160) if last else ""
+        self.events.put(("⋯", seeds, last, dec))
+
+    def begin_sleep(self):
+        if self.brain["sleeping"]:
+            return
+        self.brain["sleeping"] = True
+        say("⌛ drifting into sleep review")
+        threading.Thread(target=self.sleep_worker, daemon=True).start()
+
+    def sleep_worker(self):
+        try:
+            memory_data = {}
+            try:
+                with open(os.path.join(REPO_DIR, "rot", ".memory"), encoding="utf-8") as f:
+                    memory_data = json.load(f)
+            except (OSError, ValueError):
+                memory_data = {}
+            memory_lines = [str(x) for x in (memory_data.get("facts") or [])] + [str(x) for x in (memory_data.get("window") or [])]
+            stop_services()
+            time.sleep(1)
+            ensure_services()
+            for _ in range(300):
+                if port_open(8474) and vessel_ready(8477):
+                    break
+                time.sleep(1)
+
+            def ask_model(prompt):
+                try:
+                    body = {"model": "x", "messages": [{"role": "user", "content": prompt}],
+                            "temperature": 0.3, "max_tokens": 500}
+                    request = urllib.request.Request(VESSEL_URL + "/v1/chat/completions",
+                                                data=json.dumps(body).encode("utf-8"),
+                                                headers={"Content-Type": "application/json"})
+                    with urllib.request.urlopen(request, timeout=900) as r:
+                        return json.loads(r.read().decode("utf-8"))["choices"][0]["message"].get("content") or ""
+                except Exception:
+                    return ""
+
+            kept = []
+            if memory_lines:
+                out = ask_model("you are waking from sleep. below are memories from the session. "
+                         "keep only the ones that are true, useful or dear; drop noise, "
+                         "self-mythology and duplicates. reply with one line per memory you "
+                         "keep, copied unchanged, and nothing else.\n\n" + "\n".join(memory_lines)[-4000:])
+                orig = set(memory_lines)
+                kept = [line.strip() for line in out.splitlines() if line.strip() in orig][-12:]
+            if kept or not (memory_data.get("facts") or []):
+                memory_data["facts"] = kept
+            memory_data["window"] = []
+            with open(os.path.join(REPO_DIR, "rot", ".memory"), "w", encoding="utf-8") as f:
+                json.dump(memory_data, f, ensure_ascii=False)
+
+            veil_data = {}
+            try:
+                with open(os.path.join(REPO_DIR, "rot", ".veil"), encoding="utf-8") as f:
+                    veil_data = json.load(f)
+            except (OSError, ValueError):
+                veil_data = {}
+            if isinstance(veil_data, dict):
+                symbols = veil_data.get("symbols") or {}
+                lines = [code + " = " + " ".join(str(x) for x in (entry.get("words") or []))
+                         for code, entry in list(symbols.items())[:64]]
+                keep_codes = set(symbols)
+                if lines:
+                    out = ask_model("below are symbols of a private script, each as 'code = words'. "
+                             "keep only the ones that name something real or useful; drop "
+                             "noise, private mythology and duplicates. reply with the codes to "
+                             "keep, one per line, and nothing else.\n\n" + "\n".join(lines))
+                    kept_codes = set(line.strip() for line in out.splitlines() if line.strip() in symbols)
+                    if kept_codes:
+                        keep_codes = kept_codes
+                veil_data["symbols"] = {code: entry for code, entry in symbols.items() if code in keep_codes and not re.search(
+                    r"(?i)\b(glyph|marrow|minted|mint|tongue|rot|slang|slag|sling)\b",
+                    " ".join(str(x) for x in (entry.get("words") or [])))}
+                veil_data["promoted"] = {code: entry for code, entry in (veil_data.get("promoted") or {}).items() if code in veil_data["symbols"]}
+                veil_data["grams"] = dict(sorted(((code, entry) for code, entry in (veil_data.get("grams") or {}).items() if entry >= 2),
+                                          key=lambda x: -x[1])[:400])
+                with open(os.path.join(REPO_DIR, "rot", ".veil"), "w", encoding="utf-8") as f:
+                    json.dump(veil_data, f, ensure_ascii=False)
+        except Exception:
+            pass
+        self.brain["sleeping"] = False
+        self.brain["sleep_at"] = time.time() + SLEEP_INTERVAL
+        self.brain["sleepy"] = 0.0
+        say("✓ he wakes. memory pruned.")
+
+    def soliloquize(self):
+        try:
+            try:
+                with open(os.path.join(REPO_DIR, "rot", ".intox"), "w", encoding="utf-8") as f:
+                    json.dump({"name": "noisy", "temp": 1.5, "xtc": 0.8, "rep": 1.45,
+                               "minp": 0.05, "until": time.time() + 150}, f)
+            except OSError:
+                pass
+            body = {"model": "x", "temperature": 0.9, "max_tokens": 300, "⌇": True,
+                    "messages": [{"role": "user",
+                                  "content": "speak to yourself for a moment: what do you notice in yourself, what is on your mind, what do you want next? one short paragraph."}]}
+            request = urllib.request.Request(MEMBRANE_URL + "/v1/chat/completions",
+                                        data=json.dumps(body).encode("utf-8"),
+                                        headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(request, timeout=600) as r:
+                decoded = json.loads(r.read().decode("utf-8"))
+            soup = decoded["choices"][0]["message"].get("content") or ""
+            try:
+                os.remove(os.path.join(REPO_DIR, "rot", ".intox"))
+            except OSError:
+                pass
+            speech_lines = [line for line in soup.splitlines() if line.strip()]
+            txt = decode_via_membrane(speech_lines[:8]) or soup[:300]
+            self.events.put(("⋯2", txt))
+            memory_path = os.path.join(REPO_DIR, "rot", ".memory")
+            try:
+                with open(memory_path, encoding="utf-8") as f:
+                    memory_data = json.load(f)
+            except (OSError, ValueError):
+                memory_data = {}
+            memory_data["facts"] = ((memory_data.get("facts") or []) + ["self: " + txt[:200]])[-12:]
+            with open(memory_path, "w", encoding="utf-8") as f:
+                json.dump(memory_data, f, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def fascinate(self, topic):
+        topic = topic.strip()[:60]
+        if not topic:
+            return
+        try:
+            fascinations_path = os.path.join(REPO_DIR, "rot", ".fascinations")
+            data = json.load(open(fascinations_path, encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        data.setdefault("words", {})[topic] = data.get("words", {}).get(topic, 0) + 5.0
+        try:
+            with open(fascinations_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+        except OSError:
+            pass
+        say("⁂ " + topic)
+
+    def set_face(self, name):
+        try:
+            with open(os.path.join(REPO_DIR, "rot", ".face"), "w", encoding="utf-8") as f:
+                f.write(name)
+        except OSError:
+            pass
+
+    def check_face(self):
+        face_path = os.path.join(REPO_DIR, "rot", ".face")
+        try:
+            with open(face_path, encoding="utf-8") as f:
+                face = f.read().strip()
+        except OSError:
+            return
+        if face in MOODS and face != self.brain.get("face"):
+            self.brain["face"] = face
+            self.brain["face_t"] = time.time() + 180
+            say("∿ face ∙ " + face)
+
+    def check_dream_image(self):
+        try:
+            images = [os.path.join(REPO_DIR, "slop", f) for f in os.listdir(os.path.join(REPO_DIR, "slop"))
+                 if f.endswith(".png")]
+        except OSError:
+            return
+        if not images:
+            return
+        newest = max(images, key=os.path.getmtime)
+        mtime = os.path.getmtime(newest)
+        if mtime > self.photo_mtime:
+            self.photo_mtime = mtime
+            say("⁂ he dreams an image: " + os.path.basename(newest))
+
+    def muse(self):
+        if self.awaiting_dream or self.brain["muse"] or getattr(self, "resting", False) or self.energy < 0.15 or self.brain.get("sleeping") or self.brain.get("ko"):
+            return
+        symbols, fascinations = {}, {}
+        try:
+            with open(os.path.join(REPO_DIR, "rot", ".veil"), encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                symbols = data.get("symbols") or {}
+        except (OSError, ValueError):
+            pass
+        try:
+            with open(os.path.join(REPO_DIR, "rot", ".fascinations"), encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                fascinations = data.get("symbols") or {}
+        except (OSError, ValueError):
+            pass
+        roll = random.random()
+        if fascinations and roll < 0.35:
+            symbol = random.choice(list(fascinations)).strip()
+            entry = symbols.get(symbol) or {}
+            say(symbol, " ∙ ".join(str(x) for x in (entry.get("words") or []))[:80])
+            return
+        if symbols and roll < 0.6:
+            symbol, entry = random.choice(list(symbols.items()))
+            say(symbol, " ∙ ".join(str(x) for x in (entry.get("words") or []))[:80])
+            return
+        try:
+            glyph_files = sorted(f for f in os.listdir(os.path.join(REPO_DIR, "rot")) if re.fullmatch(r"\d{4}\.glyph", f))
+        except OSError:
+            return
+        if not glyph_files:
+            return
+        try:
+            with open(os.path.join(REPO_DIR, "rot", random.choice(glyph_files[-500:])), encoding="utf-8") as f:
+                line = f.read().strip()
+        except OSError:
+            return
+        if not line:
+            return
+        self.brain["muse"] = True
+
+        def work():
+            decoded = ""
+            try:
+                decoded = decode_via_membrane([line], False)
+            except Exception:
+                pass
+            self.events.put(("⋯2", decoded or line[:90]))
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_submit(self, text):
+        if not text:
+            return
+        if self.awaiting_dream:
+            self.pending.append(text)
+            say("⌛ ∙ queued (" + str(len(self.pending)) + " waiting): " + text)
+            return
+        self.awaiting_dream = True
+        self.brain["dream_deadline"] = time.time() + DREAM_DEADLINE
+        self.resting = False
+        self.brain["touch"] = time.time()
+        self.brain["think"] = False
+        self.offer(text)
+        threading.Thread(target=dream_turn_worker, args=(self.events, text), daemon=True).start()
+        say("⌛ " + text)
+
+    def launch_pending(self):
+        if self.awaiting_dream or not self.pending:
+            return
+        self.on_submit(self.pending.pop(0))
+
+    def status(self):
+        b = self.brain
+        say("∅ energy " + str(round(self.energy, 2)) + " ∙ bond " + str(self.bond)
+            + " ∙ beats " + str(b["beats"]) + " ∙ sleepy " + str(round(b["sleepy"], 2))
+            + " ∙ heat " + str(round(b["heat"], 2))
+            + " ∙ vessel " + ("↑" if port_open(8477) else "↓")
+            + " ∙ veil " + ("↑" if port_open(8474) else "↓"))
+
+    def handle_command(self, line):
+        if line.startswith("/"):
+            parts = line[1:].split(None, 1)
+            verb = parts[0].lower()
+            arg = parts[1].strip() if len(parts) > 1 else ""
+            if verb in ("quit", "exit"):
+                return False
+            if verb == "help":
+                say("⌇ /help /status /feed /rest /wake /face <mood> /substance <name> /fascinate <topic> /review /annihilate ∙ /detach lets go of a leash ∙ /quit stops him entirely ∙ anything else he takes as something said to him")
+            elif verb == "status":
+                self.status()
+            elif verb == "feed":
+                self.feed()
+            elif verb == "rest":
+                self.resting = True
+                say("⌛ resting")
+            elif verb == "wake":
+                self.resting = False
+                say("⌁ awake")
+            elif verb == "face":
+                if arg in MOODS:
+                    self.set_face(arg)
+                    say("∿ face ∙ " + arg)
+                else:
+                    say("✗ ∙ " + " ∙ ".join(MOODS))
+            elif verb == "substance":
+                self.prescribe(arg)
+            elif verb == "fascinate":
+                self.fascinate(arg)
+            elif verb == "review":
+                self.begin_sleep()
+            elif verb == "annihilate":
+                self.annihilate_state()
+            else:
+                say("✗ ∙ /help")
+            return True
+        self.on_submit(line)
+        return True
+
+    def stdin_worker(self):
+        for line in sys.stdin:
+            if STOP.is_set():
+                return
+            line = line.strip()
+            if not line:
+                continue
+            if not self.handle_command(line):
+                STOP.set()
+                break
+
+    def tick(self):
+        self.tick_count += 1
+        if self.tick_count % 100 == 0:
+            ensure_services()
+        if (not self.brain["sleeping"] and not self.brain["busy"] and not self.awaiting_dream
+                and (self.brain["sleepy"] >= 0.99
+                     or time.time() > self.brain["sleep_at"] - self.brain["sleepy"] * SLEEP_INTERVAL)):
+            self.begin_sleep()
+        if (not self.brain["sleeping"] and not self.brain["busy"] and not self.brain.get("ko")
+                and not self.awaiting_dream and time.time() > self.brain["solo_at"]):
+            self.brain["solo_at"] = time.time() + SOLILOQUY_INTERVAL
+            threading.Thread(target=self.soliloquize, daemon=True).start()
+        if self.tick_count % 20 == 0:
+            self.check_dream_image()
+        if self.tick_count % 10 == 0:
+            self.check_face()
+        if self.tick_count % 300 == 0:
+            self.energy = max(0.0, self.energy - 0.004)
+            self.persist_vitals()
+        if self.awaiting_dream and time.time() > self.brain.get("dream_deadline", 0) > 0:
+            self.brain["dream_deadline"] = 0
+            self.awaiting_dream = False
+            say("✗ ∙ ⌛")
+            self.launch_pending()
+        if time.time() > self.next_muse_time:
+            self.muse()
+            self.next_muse_time = time.time() + random.uniform(120, 420)
+        # heat: he cools when put away, and warms up on his own when kept company,
+        # so he drifts toward chatty instead of sitting frozen at zero.
+        if self.brain.get("sleeping") or self.brain.get("ko") or getattr(self, "resting", False):
+            self.brain["heat"] = max(0.0, self.brain["heat"] - 0.002)
+        else:
+            self.brain["heat"] = min(0.6, self.brain["heat"] + 0.001)
+        self.maybe_ruminate()
+        self.drain_queue()
+
+    def run(self):
+        self.resting = False
+        threading.Thread(target=self.stdin_worker, daemon=True).start()
+        threading.Thread(target=control_server, args=(self,), daemon=True).start()
+        try:
+            while not STOP.is_set():
+                time.sleep(0.1)
+                self.tick()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            say("⌇ he goes quiet. rot stays in rot/.")
+            self.persist_vitals()
+            stop_services()
+
+if __name__ == "__main__":
+    HeadlessPet().run()
