@@ -363,17 +363,36 @@ def retire_top_token(txt):
     tokens = [t for t in str(txt).split() if t]
     if not tokens or not MINT_URL:
         return
-    top_token = max(set(tokens), key=tokens.count)
-    minted_ids = [i for i in encode_text(top_token) if i >= len(TOKENS)]
-    for i in minted_ids[:2]:
+    # ⟡0007 — empty the symbols that actually repeat: the words inside the loop
+    # tail find_loop_cut found, not the reply's globally most frequent word
+    cut = find_loop_cut(txt)
+    if cut is not None:
+        offenders = list(dict.fromkeys(tokens[cut:]))
+    else:
+        offenders = [max(set(tokens), key=tokens.count)]
+    if any(word.startswith("∙") and word not in TWINS for word in offenders):
+        load_twins()
+    minted_ids = []
+    for word in offenders:
+        # base-vocab ids can never be retired; their minted twins can
+        minted_ids.extend(i for i in resolve_minted(encode_text(word)) if i >= len(TOKENS))
+    minted_ids = list(dict.fromkeys(minted_ids))
+    if not minted_ids:
+        log_error("retire ✗ ∅ no minted ids for " + repr(offenders)[:160])
+        return
+    retired = []
+    for i in minted_ids[:12]:
         try:
             request = urllib.request.Request(MINT_URL.rstrip("/") + "/retire",
-                                        data=json.dumps({"id": i}).encode("utf-8"),
-                                        headers={"Content-Type": "application/json"})
+                                    data=json.dumps({"id": i}).encode("utf-8"),
+                                    headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(request, timeout=10) as r:
                 r.read()
-        except Exception:
-            pass
+            retired.append(i)
+        except Exception as err:
+            log_error("retire " + str(i) + " ✗ " + repr(err)[:200])
+    if retired:
+        log_error("retired ⟡ " + ",".join(str(i) for i in retired) + " ← " + repr(offenders)[:160])
 
 def punish_step(ids):
     try:
@@ -720,6 +739,50 @@ def update_dose(ids):
     except OSError:
         pass                                                
 TWINS = {}                                                             
+TWINS_PATH = os.path.join(REPO_DIR, "rot", ".twins")
+
+def save_twins():
+    try:
+        with open(TWINS_PATH, "w", encoding="utf-8") as f:
+            json.dump(TWINS, f, ensure_ascii=False)
+    except (OSError, TypeError):
+        pass
+
+def load_twins():
+    # the sidecar remembers every minted twin; this process forgets them on
+    # restart, so rebuild the glyph run -> minted id map from /stars
+    try:
+        with open(TWINS_PATH, encoding="utf-8") as f:
+            saved = json.load(f)
+        if isinstance(saved, dict):
+            for run, token_id in saved.items():
+                TWINS.setdefault(run, int(token_id))
+    except (OSError, ValueError, TypeError):
+        saved = {}
+    n_base = len(TOKENS)
+    if not MINT_URL or n_base <= 0:
+        return
+    for start in range(0, 4096, 400):
+        ids = [n_base + k for k in range(start, start + 400)]
+        try:
+            body = json.dumps({"ids": ids, "k": 8, "min_sim": 0.0}).encode("utf-8")
+            request = urllib.request.Request(MINT_URL.rstrip("/") + "/stars", data=body,
+                                    headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(request, timeout=30) as response:
+                stars = (json.loads(response.read().decode("utf-8")).get("stars") or [])
+        except Exception:
+            break
+        if not stars:
+            continue
+        fresh = False
+        for star in stars:
+            coat = (star.get("coat") or "").strip()
+            token_id = star.get("id")
+            if coat and coat.startswith("∙") and isinstance(token_id, int) and coat not in TWINS:
+                TWINS[coat] = token_id
+                fresh = True
+        if fresh:
+            save_twins()
 
 def mint_twin(run, token_id):
 
@@ -730,6 +793,7 @@ def mint_twin(run, token_id):
         with urllib.request.urlopen(request, timeout=30) as response:
             response_data = json.loads(response.read())
         TWINS[run] = response_data["id"]
+        save_twins()
         return response_data["id"]
     except Exception:
         return None
@@ -996,8 +1060,8 @@ class VeilHandler(BaseHTTPRequestHandler):
                                          "repeat_penalty": 1.18,
                                          "presence_penalty": 0.55,
                                      "frequency_penalty": 0.3,
-                                     "dry_multiplier": 0.8, "dry_base": 1.75,
-                                     "dry_allowed_length": 2,
+                                     "dry_multiplier": 0.8 if attempt == 0 else 1.0, "dry_base": 1.75,
+                                     "dry_allowed_length": 2 if attempt == 0 else 1,
                                      "xtc_probability": float(intox.get("xtc", 0.35)),
                                      "xtc_threshold": 0.1,
                                      "min_p": float(intox.get("minp", 0.05)),
@@ -1084,8 +1148,8 @@ class VeilHandler(BaseHTTPRequestHandler):
                                      "repeat_penalty": float(intox.get("rep", 1.18 + 0.12*attempt)),
                                      "presence_penalty": 0.55,
                                      "frequency_penalty": 0.3,
-                                     "dry_multiplier": 0.8, "dry_base": 1.75,
-                                     "dry_allowed_length": 2,
+                                     "dry_multiplier": 0.8 if attempt == 0 else 1.0, "dry_base": 1.75,
+                                     "dry_allowed_length": 2 if attempt == 0 else 1,
                                      "xtc_probability": float(intox.get("xtc", 0.35)),
                                      "xtc_threshold": 0.1,
                                      "min_p": float(intox.get("minp", 0.05)),
@@ -1101,16 +1165,21 @@ class VeilHandler(BaseHTTPRequestHandler):
                         retire_top_token(reply_text)
                         cut = find_loop_cut(reply_text)
                         if cut is not None and cut >= 12:
-                            reply_text = " ".join(reply_text.split()[:cut])
-                            reply = "\n".join(l for l in reply_text.splitlines() if not parse_tool_line(l))
-                            try:
-                                request = urllib.request.Request(MINT_URL + "/wear",
-                                    data=json.dumps({"ids": [int(x) for x in encode_text(reply_text)], "amount": 0.02}).encode("utf-8"),
-                                    headers={"Content-Type": "application/json"})
-                                urllib.request.urlopen(request, timeout=30)
-                            except Exception:
-                                pass
-                            break
+                            trimmed = " ".join(reply_text.split()[:cut])
+                            # only deliver the truncation when it actually
+                            # rescues the reply; if the loop ate most of it,
+                            # a retry with the emptied tokens has a better chance
+                            if not is_degenerate(trimmed) and find_loop_cut(trimmed) is None:
+                                reply_text = trimmed
+                                reply = "\n".join(l for l in reply_text.splitlines() if not parse_tool_line(l))
+                                try:
+                                    request = urllib.request.Request(MINT_URL + "/wear",
+                                        data=json.dumps({"ids": [int(x) for x in encode_text(reply_text)], "amount": 0.02}).encode("utf-8"),
+                                        headers={"Content-Type": "application/json"})
+                                    urllib.request.urlopen(request, timeout=30)
+                                except Exception:
+                                    pass
+                                break
                         if attempt < 2:
                             context = (context + "\n\n(that answer collapsed into repetition. answer again, briefly, in fresh words.)")[-CONTEXT_BUDGET:]
                             continue
@@ -1261,8 +1330,8 @@ class VeilHandler(BaseHTTPRequestHandler):
                                      "repeat_penalty": float(intox.get("rep", 1.18 + 0.12*attempt)),
                                      "presence_penalty": 0.55,
                                      "frequency_penalty": 0.3,
-                                     "dry_multiplier": 0.8, "dry_base": 1.75,
-                                     "dry_allowed_length": 2,
+                                     "dry_multiplier": 0.8 if attempt == 0 else 1.0, "dry_base": 1.75,
+                                     "dry_allowed_length": 2 if attempt == 0 else 1,
                                      "xtc_probability": float(intox.get("xtc", 0.35)),
                                      "xtc_threshold": 0.1,
                                      "min_p": float(intox.get("minp", 0.05)),
@@ -1300,20 +1369,25 @@ class VeilHandler(BaseHTTPRequestHandler):
                         retire_top_token(reply_text)
                         cut = find_loop_cut(reply_text)
                         if cut is not None and cut >= 12:
-                            reply_text = " ".join(reply_text.split()[:cut])
-                            reply = "\n".join(l for l in reply_text.splitlines() if not parse_tool_line(l))
-                            stream_text = "\n".join(x for x in (decode_line(l, False, 0.0 if is_record_mode else float(intox.get("dose", tongue_dose))) for l in
-                                [l for l in reply_text.splitlines()
-                                 if not parse_tool_line(l) and not is_more_marker(l)]) if x)
-                            self.send_sse({"∇": (stream_sofar + stream_text), "Ο": reply_text})
-                            try:
-                                urllib.request.urlopen(urllib.request.Request(MINT_URL + "/wear",
-                                    data=json.dumps({"ids": [int(x) for x in encode_text(reply_text)], "amount": 0.02}).encode("utf-8"),
-                                    headers={"Content-Type": "application/json"}), timeout=30)
-                            except Exception:
-                                pass
-                            loop = False
-                            break
+                            trimmed = " ".join(reply_text.split()[:cut])
+                            # only deliver the truncation when it actually
+                            # rescues the stream; if the loop ate most of it,
+                            # a retry with the emptied tokens has a better chance
+                            if not is_degenerate(trimmed) and find_loop_cut(trimmed) is None:
+                                reply_text = trimmed
+                                reply = "\n".join(l for l in reply_text.splitlines() if not parse_tool_line(l))
+                                stream_text = "\n".join(x for x in (decode_line(l, False, 0.0 if is_record_mode else float(intox.get("dose", tongue_dose))) for l in
+                                    [l for l in reply_text.splitlines()
+                                     if not parse_tool_line(l) and not is_more_marker(l)]) if x)
+                                self.send_sse({"∇": (stream_sofar + stream_text), "Ο": reply_text})
+                                try:
+                                    urllib.request.urlopen(urllib.request.Request(MINT_URL + "/wear",
+                                        data=json.dumps({"ids": [int(x) for x in encode_text(reply_text)], "amount": 0.02}).encode("utf-8"),
+                                        headers={"Content-Type": "application/json"}), timeout=30)
+                                except Exception:
+                                    pass
+                                loop = False
+                                break
                         if attempt < 2:
                             loop = False
                             context = (context + "\n\n(that answer collapsed into repetition. answer again, briefly, in fresh words.)")[-CONTEXT_BUDGET:]
