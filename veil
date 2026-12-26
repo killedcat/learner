@@ -1219,7 +1219,9 @@ class VeilHandler(BaseHTTPRequestHandler):
                     with urllib.request.urlopen(request, timeout=560) as r:
                         response_data = json.loads(r.read().decode("utf-8"))
                     reply_text = response_data["choices"][0]["message"].get("content") or ""
-                    if not is_record_mode and (is_degenerate(reply_text) or find_loop_cut(reply_text) is not None):
+                    decoded_reply = "\n".join(decode_line(l, False, 0.0) for l in reply_text.splitlines() if l.strip())
+                    if not is_record_mode and (is_degenerate(reply_text) or find_loop_cut(reply_text) is not None
+                            or (decoded_reply.strip() and (is_degenerate(decoded_reply) or find_loop_cut(decoded_reply) is not None))):
                         decay_dose()
                         retire_top_token(reply_text)
                         cut = find_loop_cut(reply_text)
@@ -1419,7 +1421,8 @@ class VeilHandler(BaseHTTPRequestHandler):
                             stream_text = "\n".join(x for x in (decode_line(l, False, 0.0 if is_record_mode else float(intox.get("dose", tongue_dose))) for l in
                                 [l for l in reply_text.splitlines()
                                  if not parse_tool_line(l) and not is_more_marker(l)]) if x)
-                            if not is_record_mode and (is_degenerate(reply_text) or find_loop_cut(reply_text) is not None):
+                            if not is_record_mode and (is_degenerate(reply_text) or find_loop_cut(reply_text) is not None
+                                    or (stream_text and (is_degenerate(stream_text) or find_loop_cut(stream_text) is not None))):
                                 loop = True
                                 break
                             self.send_sse({"∇": (stream_sofar + stream_text), "Ο": reply_text})
