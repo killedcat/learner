@@ -4328,7 +4328,7 @@ void llama_vocab_marrow_set_capacity(const struct llama_model * model, uint32_t 
 
 // rebirth with inheritance: a fresh id wearing the frozen row of its dead twin
 llama_token llama_vocab_marrow_add2(const struct llama_model * model, const char * piece,
-        const llama_token * sources, uint32_t n_sources, bool inherit) {
+        const llama_token * sources, uint32_t n_sources, bool inherit, bool relation) {
     if (model == nullptr || piece == nullptr || piece[0] == '\0') {
         return LLAMA_TOKEN_NULL;
     }

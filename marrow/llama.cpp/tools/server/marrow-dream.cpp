@@ -30,6 +30,20 @@ std::string random_piece(std::mt19937 & rng) {
     return piece;
 }
 
+std::string coat_from_ids(llama_token a, llama_token b) {
+    static const char * glyphs[11] = {"⌁", "⊙", "⊃", "⊂", "∿", "⁂", "⋯", "∅", "✓", "⌛", "⌇"};
+    uint64_t h = ((uint64_t) a << 32) ^ (uint64_t) b;
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCDull;
+    h ^= h >> 33;
+    std::string piece = "⌇";
+    for (int i = 0; i < 4; ++i) {
+        piece += glyphs[h % 11];
+        h /= 11;
+    }
+    return piece;
+}
+
 } // namespace
 
 marrow_engine::marrow_engine(const llama_model * m, const llama_vocab * v) : model(m), vocab(v) {
@@ -338,8 +352,28 @@ void marrow_engine::meta_mint(bool & minted) {
 
     llama_token best_a = LLAMA_TOKEN_NULL;
     llama_token best_b = LLAMA_TOKEN_NULL;
-    float best_cos = 0.0f;
     {
+        std::lock_guard<std::mutex> lk(buf_mu);
+        float best_pair = -1.0f;
+        for (size_t i = 0; i < buf.size(); ++i) {
+            for (size_t j = i + 1; j < buf.size(); ++j) {
+                if (buf[i].word == buf[j].word || buf[i].seq != buf[j].seq) {
+                    continue;
+                }
+                if (!vocab->marrow_is_minted(buf[i].word) || !vocab->marrow_is_minted(buf[j].word)) {
+                    continue;
+                }
+                const float score = buf[i].surprise + buf[j].surprise;
+                if (score > best_pair) {
+                    best_pair = score;
+                    best_a    = buf[i].word;
+                    best_b    = buf[j].word;
+                }
+            }
+        }
+    }
+    if (best_a == LLAMA_TOKEN_NULL || best_b == LLAMA_TOKEN_NULL) {
+        float best_cos = 0.0f;
         llama_vocab_marrow_lock(model);
         const float * rows = llama_vocab_marrow_rows(model);
         if (rows != nullptr) {
@@ -387,6 +421,9 @@ void marrow_engine::meta_mint(bool & minted) {
     if (best_a == LLAMA_TOKEN_NULL || best_b == LLAMA_TOKEN_NULL) {
         return;
     }
+    if (best_a > best_b) {
+        std::swap(best_a, best_b);
+    }
 
     const llama_token sources[2] = {best_a, best_b};
     std::vector<llama_token> ing_a(32), ing_b(32);
@@ -400,16 +437,10 @@ void marrow_engine::meta_mint(bool & minted) {
         }
     }
 
-    static thread_local std::mt19937 rng{std::random_device{}()};
-    for (int attempt = 0; attempt < 32 && !minted; ++attempt) {
-        const std::string piece = random_piece(rng);
-        if (vocab->marrow_living(piece) != LLAMA_TOKEN_NULL) {
-            continue;
-        }
-        const llama_token id = llama_vocab_marrow_add2(model, piece.c_str(), sources, 2, false);
-        if (id != LLAMA_TOKEN_NULL) {
-            minted = true;
-        }
+    const std::string piece = coat_from_ids(best_a, best_b);
+    if (vocab->marrow_living(piece) == LLAMA_TOKEN_NULL
+            && llama_vocab_marrow_add2(model, piece.c_str(), sources, 2, false) != LLAMA_TOKEN_NULL) {
+        minted = true;
     }
 }
 

@@ -186,8 +186,18 @@ MINTED_BY_ID = {}
 def update_minted(veil_state):
     MINTED_WORDS.clear()
     MINTED_BY_ID.clear()
-
-    return
+    for code, entry in (veil_state.get("promoted") or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        try:
+            token_id = int(entry.get("id"))
+        except (TypeError, ValueError):
+            continue
+        words = " ".join(str(w) for w in (entry.get("words") or []))
+        if not words:
+            continue
+        MINTED_BY_ID[token_id] = words
+        MINTED_WORDS["".join(BYTE_TO_CHAR[b] for b in words.encode("utf-8"))] = token_id
 
 def load_veil_state():
     try:
@@ -531,19 +541,62 @@ def resolve_minted(ids):
         resolved.append(twin_id if twin_id is not None else token_id)
     return resolved
 
+def group_words(ids, raw_words):
+    words = []
+    current, current_ids = "", []
+    for token_id, raw in zip(ids, raw_words):
+        piece = decode_bytes_to_text(raw)
+        if not piece:
+            continue
+        starts_new = piece[:1].isspace()
+        piece = piece.strip()
+        if not piece:
+            continue
+        if starts_new and current:
+            words.append((current, current_ids))
+            current, current_ids = "", []
+        current += piece
+        current_ids.append(token_id)
+    if current:
+        words.append((current, current_ids))
+    return words
+
+def has_tongue_material(gram_words):
+    return any(any(ch.isdigit() or ch in GLYPH_ALPHABET or ch == "∙" for ch in word)
+               for word in gram_words)
+
+def coat_from_sources(veil_state, source_ids):
+    key = ",".join(str(x) for x in sorted(source_ids))
+    salt = 0
+    while True:
+        digest = hashlib.sha256(f"{key}#{salt}".encode("utf-8")).digest()
+        code = "⌇" + "".join(GLYPH_ALPHABET[b % len(GLYPH_ALPHABET)] for b in digest[:4])
+        if code not in veil_state["symbols"]:
+            return code
+        salt += 1
+
 def promote_grams(veil_state, ids, words):
-    cleaned = [decode_bytes_to_text(x).strip() for x in words]
-    kept_pairs = [(i, x) for i, x in zip(ids, cleaned) if x]
-    lowered = [x.lower() for x in (y for _, y in kept_pairs)]
+    word_spans = group_words(ids, words)
+    low = [w.lower() for w, _ in word_spans]
     seen = set()
+    contexts = veil_state.setdefault("gram_ctx", {})
     for n in (2, 3, 4):
-        for i in range(len(lowered) - n + 1):
-            if not all(is_plain_word(z) for z in lowered[i:i + n]):
+        for i in range(len(low) - n + 1):
+            if not all(is_plain_word(z) for z in low[i:i + n]):
                 continue
-            gram = " ∙ ".join(lowered[i:i + n])
-            if gram not in seen:                                                                  
-                seen.add(gram)
-                veil_state["grams"][gram] = veil_state["grams"].get(gram, 0) + 1
+            gram = " ∙ ".join(low[i:i + n])
+            if gram in seen:
+                continue
+            seen.add(gram)
+            left = low[i - 1] if i > 0 else ""
+            right = low[i + n] if i + n < len(low) else ""
+            context = left + "|" + right
+            ctxs = contexts.setdefault(gram, [])
+            if context in ctxs:
+                continue
+            if len(ctxs) < 8:
+                ctxs.append(context)
+            veil_state["grams"][gram] = veil_state["grams"].get(gram, 0) + 1
     veil_state["count"] += 1
     for gram, count in sorted(veil_state["grams"].items(), key=lambda x: (-x[1], x[0])):
         if count < GRAM_MIN_COUNT:
@@ -552,44 +605,44 @@ def promote_grams(veil_state, ids, words):
             continue
         if len(veil_state["symbols"]) >= 64:
             break
-        if not any(any(not (0x41 <= ord(ch) <= 0x5A or 0x61 <= ord(ch) <= 0x7A) for ch in cleaned)
-                   for cleaned in gram.split(" ∙ ")):
+        gram_words = gram.split(" ∙ ")
+        if not has_tongue_material(gram_words):
             continue
-        code = next_symbol_code(veil_state)
+        sources = []
+        seen_ids = set()
+        for word, word_ids in word_spans:
+            if word.lower() in gram_words and len(sources) < 8:
+                for token_id in word_ids:
+                    if token_id < len(TOKENS) and token_id not in seen_ids:
+                        sources.append(token_id)
+                        seen_ids.add(token_id)
+        code = coat_from_sources(veil_state, sources) if sources else next_symbol_code(veil_state)
         while code in veil_state["symbols"]:
             code = next_symbol_code(veil_state)
-        gram_words = gram.split(" ∙ ")
         veil_state["symbols"][code] = {"words": gram_words, "born": veil_state["count"], "last": veil_state["count"]}
         veil_state["grams"][gram] = 0
+        contexts.pop(gram, None)
 
-        if MINT_URL:
-            sources = []
-            seen = set()
-            for idx, word in enumerate(lowered):
-                if word in gram_words and len(sources) < 8:
-                    token_id = kept_pairs[idx][0]
-                    if token_id < len(TOKENS) and token_id not in seen:
-                        sources.append(token_id)
-                        seen.add(token_id)
-            if sources:
-                try:
-                    body = json.dumps({"piece": code, "sources": sources}).encode("utf-8")
-                    request = urllib.request.Request(MINT_URL.rstrip("/") + "/mint", data=body,
-                                                headers={"Content-Type": "application/json"})
-                    with urllib.request.urlopen(request, timeout=60) as response:
-                        response_data = json.loads(response.read().decode("utf-8"))
-                    if "id" in response_data:
-                        veil_state["promoted"][code] = {"id": response_data["id"], "words": gram_words, "born": veil_state["count"]}
-                        update_minted(veil_state)
-                except Exception:
-                    pass
-    lowered2 = lowered[:]
+        if MINT_URL and sources:
+            try:
+                body = json.dumps({"piece": code, "sources": sources}).encode("utf-8")
+                request = urllib.request.Request(MINT_URL.rstrip("/") + "/mint", data=body,
+                                            headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(request, timeout=60) as response:
+                    response_data = json.loads(response.read().decode("utf-8"))
+                if "id" in response_data and not response_data.get("existing"):
+                    veil_state["promoted"][code] = {"id": response_data["id"], "words": gram_words, "born": veil_state["count"]}
+                    update_minted(veil_state)
+                elif "id" in response_data:
+                    veil_state["symbols"].pop(code, None)
+            except Exception:
+                pass
     spans = []
     for code, entry in veil_state["symbols"].items():
         n = len(entry["words"])
         span_words = [x.lower() for x in entry["words"]]
-        for i in range(len(lowered2) - n + 1):
-            if lowered2[i:i + n] == span_words:
+        for i in range(len(low) - n + 1):
+            if low[i:i + n] == span_words:
                 spans.append((i, i + n, code))
     used_codes = {code for _, _, code in spans}
     for code, entry in veil_state["symbols"].items():
@@ -612,14 +665,15 @@ def promote_grams(veil_state, ids, words):
     spans.sort(key=lambda x: (-(x[1] - x[0]), x[0]))
     used, pairs = set(), []
     i = 0
-    while i < len(kept_pairs):
+    while i < len(word_spans):
         hit = next(((a, b, code) for a, b, code in spans if a == i and not (set(range(a, b)) & used)), None)
         if hit:
             pairs.append((None, hit[2]))
             used |= set(range(hit[0], hit[1]))
             i = hit[1]
         else:
-            pairs.append((kept_pairs[i][0], None))
+            for token_id in word_spans[i][1]:
+                pairs.append((token_id, None))
             i += 1
     return pairs, veil_state
 
@@ -739,6 +793,7 @@ def update_dose(ids):
     except OSError:
         pass                                                
 TWINS = {}                                                             
+TWIN_ANCHORS = set()
 TWINS_PATH = os.path.join(REPO_DIR, "rot", ".twins")
 
 def save_twins():
@@ -785,13 +840,17 @@ def load_twins():
             save_twins()
 
 def mint_twin(run, token_id):
-
+    if token_id in TWIN_ANCHORS:
+        return None
     try:
         request = urllib.request.Request(MINT_URL.rstrip("/") + "/mint",
                                     data=json.dumps({"piece": " " + run, "sources": [token_id]}).encode("utf-8"),
                                     headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(request, timeout=30) as response:
             response_data = json.loads(response.read())
+        if response_data.get("existing"):
+            return None
+        TWIN_ANCHORS.add(token_id)
         TWINS[run] = response_data["id"]
         save_twins()
         return response_data["id"]

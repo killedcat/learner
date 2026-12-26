@@ -7449,9 +7449,15 @@ void server_routes::init_routes() {
             }
         }
 
+        const llama_token prior = ctx_server.vocab->marrow_living(piece);
+        if (prior != LLAMA_TOKEN_NULL) {
+            res->ok(json{{"id", prior}, {"n_vocab", (int) ctx_server.vocab->n_tokens()}, {"existing", true}});
+            return res;
+        }
+
         const llama_token id = llama_vocab_marrow_add2(ctx_server.model_tgt, piece.c_str(),
                 sources.empty() ? nullptr : sources.data(), (uint32_t) sources.size(),
-                body.value("inherit", false));
+                body.value("inherit", false), body.value("relation", false));
         if (id == LLAMA_TOKEN_NULL) {
             res->error(format_error_response("x full or worn", ERROR_TYPE_INVALID_REQUEST));
             return res;
@@ -7665,9 +7671,20 @@ void server_routes::init_routes() {
         // every relation looks like every other relation.
         static std::vector<float> g_norms;
         static std::vector<float> g_mean;
+        static std::vector<uint8_t> g_wordlike;
         static std::mutex g_nmu;
         {
             std::lock_guard<std::mutex> lk(g_nmu);
+            if (g_wordlike.size() != n_vocab) {
+                g_wordlike.assign(n_vocab, 0);
+                char pb[64];
+                for (llama_token id = 0; id < (llama_token) n_vocab; ++id) {
+                    const int np = llama_token_to_piece(ctx_server.vocab, id, pb, sizeof(pb), 0, false);
+                    if (np > 1 && pb[0] == ' ') {
+                        g_wordlike[id] = 1;
+                    }
+                }
+            }
             if (g_norms.size() != n_vocab) {
                 g_norms.assign(n_vocab, 0.0f);
                 g_mean.assign(n_embd, 0.0f);
@@ -7715,20 +7732,11 @@ void server_routes::init_routes() {
             std::uniform_int_distribution<llama_token> uid2(0, (llama_token) n_vocab - 1);
             std::vector<llama_token> sids;
             sids.reserve(nsamp);
-            char pb2[64];
             uint32_t tries2 = 0;
             while (sids.size() < nsamp && tries2 < nsamp * 24) {
                 ++tries2;
                 const llama_token id = uid2(r2);
-                const int np2 = llama_token_to_piece(ctx_server.vocab, id, pb2, sizeof(pb2), 0, false);
-                bool speaks = false;
-                for (int p = 0; p < np2; ++p) {
-                    if ((pb2[p] >= 'A' && pb2[p] <= 'Z') || (pb2[p] >= 'a' && pb2[p] <= 'z')) {
-                        speaks = true;
-                        break;
-                    }
-                }
-                if (speaks) {
+                if (g_wordlike[id]) {
                     sids.push_back(id);
                 }
             }
@@ -7982,6 +7990,9 @@ void server_routes::init_routes() {
                 if (x == ta || x == tb) {
                     continue;
                 }
+                if (!g_wordlike[x]) {
+                    continue;
+                }
                 const float nx = g_norms[x];
                 if (nx < 1e-6f) {
                     continue;
@@ -8032,7 +8043,8 @@ void server_routes::init_routes() {
                     // novelty: how far the whole echo pair stands from (a, b)
                     const float cax = (dax_raw - dmx - mfa + m2) / (la_c * nx_c);
                     const float cbx = (dbx_raw - dmx - mfb + m2) / (lb_c * nx_c);
-                    const float closeness = std::max({cax, cbx, caco[j], cbco[j], 0.0f});
+                    const float cxc = (scx - dmx - fc_dot_m[j] + m2) / (lc_c[j] * nx_c);
+                    const float closeness = std::max({cax, cbx, caco[j], cbco[j], cxc, 0.0f});
                     const float novelty = 1.0f - closeness;
                     if (novelty <= 0.0f) {
                         continue;

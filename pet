@@ -683,6 +683,8 @@ class Pet:
                 veil_data["promoted"] = {code: entry for code, entry in (veil_data.get("promoted") or {}).items() if code in veil_data["symbols"]}
                 veil_data["grams"] = dict(sorted(((code, entry) for code, entry in (veil_data.get("grams") or {}).items() if entry >= 2),
                                           key=lambda x: -x[1])[:400])
+                veil_data["gram_ctx"] = {code: entry for code, entry in (veil_data.get("gram_ctx") or {}).items()
+                                         if code in veil_data["grams"]}
                 with open(os.path.join(REPO_DIR, "rot", ".veil"), "w", encoding="utf-8") as f:
                     json.dump(veil_data, f, ensure_ascii=False)
         except Exception:

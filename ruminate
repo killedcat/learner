@@ -1,5 +1,6 @@
 
 import json, os, random, re, threading, time
+import hashlib
 import urllib.request
 
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -11,7 +12,7 @@ EXPLORE_TEMP = float(os.environ.get("MEMBRANE_EXPLORE_TEMP", "1.18"))
 EXPLORE_PROBABILITY = float(os.environ.get("MEMBRANE_EXPLORE", "0.35"))
 MAX_TRACKED_WORDS = 12                                                                 
 VESSEL_URL = os.environ.get("MEMBRANE_VESSEL", "http://127.0.0.1:8477")
-ECHO_MINT_THRESHOLD = float(os.environ.get("MEMBRANE_ECHO_MINT", "0.10"))
+ECHO_MINT_THRESHOLD = float(os.environ.get("MEMBRANE_ECHO_MINT", "0.05"))
 MOOD_BOOST_TABLE = {"sleepy": 0.2, "scared": 0.1, "neutral": 0.6, "happy": 0.9, "curious": 1.2,
       "smug": 1.4, "sad": 0.4, "angry": 0.8}
 
@@ -130,13 +131,18 @@ def find_echo(seeds):
     except Exception:
         return None
 
+def coat_from_sources(source_ids):
+    digest = hashlib.sha256(",".join(str(x) for x in sorted(source_ids)).encode("utf-8")).digest()
+    return "∙" + "".join("⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇"[b % 11] for b in digest[:5])
+
 def mint_from_echo(echo):
     ta, tb, echoes = echo
     for entry in echoes:
         if entry.get("score", 0) >= ECHO_MINT_THRESHOLD and len(entry.get("xp", "")) > 1:
             try:
-                piece = "∙" + "".join(random.choice("⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇") for _ in range(5))
-                resp = http_post(VESSEL_URL + "/mint", {"piece": piece, "sources": [ta, tb, entry["c"], entry["x"]]})
+                sources = [ta, tb, entry["c"], entry["x"]]
+                piece = coat_from_sources(sources)
+                resp = http_post(VESSEL_URL + "/mint", {"piece": piece, "sources": sources, "relation": True})
                 return f"{resp['id']}", entry, piece
             except Exception:
                 break

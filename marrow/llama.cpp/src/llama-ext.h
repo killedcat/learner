@@ -254,7 +254,7 @@ LLAMA_API void llama_vocab_marrow_tick(const struct llama_model * model);
 LLAMA_API uint32_t llama_vocab_marrow_vital_age(const struct llama_model * model, llama_token id);
 LLAMA_API void llama_vocab_marrow_set_capacity(const struct llama_model * model, uint32_t cap);
 LLAMA_API llama_token llama_vocab_marrow_add2(const struct llama_model * model, const char * piece,
-        const llama_token * sources, uint32_t n_sources, bool inherit);
+        const llama_token * sources, uint32_t n_sources, bool inherit, bool relation = false);
 LLAMA_API void llama_vocab_marrow_snap_birth(const struct llama_model * model, llama_token id,
         const float * row, int64_t n_embd);
 LLAMA_API uint32_t llama_vocab_marrow_sources_copy(const struct llama_model * model, llama_token id,
