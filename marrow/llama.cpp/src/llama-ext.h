@@ -310,6 +310,10 @@ LLAMA_API llama_token llama_vocab_marrow_wake(const struct llama_model * model, 
 // if the row was baked.
 LLAMA_API bool llama_vocab_marrow_bake(const struct llama_model * model, llama_token clone_id);
 
+// ⟡0007: re-apply the ledger's sediment section to the base coat after load,
+// so bake drift persists across process restarts
+LLAMA_API void llama_vocab_marrow_sediment_apply(const struct llama_model * model);
+
 // ⟡0008 echo plumbing — the frozen embedding table, described so the server
 // can borrow it in place for a gemm without copying a byte
 LLAMA_API int64_t llama_model_tok_embd_ne0(const struct llama_model * model);

@@ -19,6 +19,7 @@ VESSEL_URL = os.environ.get("MEMBRANE_VESSEL", "http://127.0.0.1:8477").rstrip("
 SLEEP_INTERVAL = float(os.environ.get("MEMBRANE_SLEEP", "2700"))
 SOLILOQUY_INTERVAL = float(os.environ.get("MEMBRANE_SOLILOQUY", "3600"))
 CONTEXT_SIZE = int(os.environ.get("MEMBRANE_CTX", "8192"))
+ENERGY_FLOOR = max(0.0, min(1.0, float(os.environ.get("MEMBRANE_ENERGY_FLOOR", "0.7"))))
 DREAM_DEADLINE = float(os.environ.get("MEMBRANE_DREAM_DEADLINE", "1800"))
 TEMPLATE_PATH = os.environ.get("MEMBRANE_TEMPLATE") or (
     os.path.join(REPO_DIR, "crack", "rwkv.jinja") if "rwkv" in os.path.basename(MODEL_PATH).lower() else "")
@@ -374,7 +375,7 @@ class HeadlessPet:
         saved = load_vitals()
         now = time.time()
         elapsed = max(0.0, now - float(saved.get("last") or now))
-        self.energy = max(0.0, min(1.0, float(saved.get("energy", 1.0)) - elapsed / 7200.0))
+        self.energy = max(ENERGY_FLOOR, min(1.0, float(saved.get("energy", 1.0)) - elapsed / 7200.0))
         self.bond = int(saved.get("bond", 0))
         self.events = queue.Queue()
         self.awaiting_dream = False
@@ -582,13 +583,9 @@ class HeadlessPet:
             except (OSError, ValueError):
                 memory_data = {}
             memory_lines = [str(x) for x in (memory_data.get("facts") or [])] + [str(x) for x in (memory_data.get("window") or [])]
-            stop_services()
-            time.sleep(1)
-            ensure_services()
-            for _ in range(300):
-                if port_open(8474) and vessel_ready(8477):
-                    break
-                time.sleep(1)
+
+            # judge the session with the lived-in model: sediment, worn and
+            # baked rows included. the restart below would wipe all of that.
 
             def ask_model(prompt):
                 try:
@@ -604,12 +601,14 @@ class HeadlessPet:
 
             kept = []
             if memory_lines:
-                out = ask_model("you are waking from sleep. below are memories from the session. "
+                numbered = "\n".join(str(i + 1) + ". " + line for i, line in enumerate(memory_lines))
+                out = ask_model("you are waking from sleep. below are numbered memories from the session. "
                          "keep only the ones that are true, useful or dear; drop noise, "
-                         "self-mythology and duplicates. reply with one line per memory you "
-                         "keep, copied unchanged, and nothing else.\n\n" + "\n".join(memory_lines)[-4000:])
-                orig = set(memory_lines)
-                kept = [line.strip() for line in out.splitlines() if line.strip() in orig][-12:]
+                         "self-mythology and duplicates. reply with only the numbers of the "
+                         "memories to keep, like: keep 1, 2, 5 - and nothing else.\n\n" + numbered[-4000:])
+                picks = sorted({int(x) for x in re.findall(r"\d+", out or "")
+                                if 1 <= int(x) <= len(memory_lines)})
+                kept = [memory_lines[i - 1].strip() for i in picks][-12:]
             if kept or not (memory_data.get("facts") or []):
                 memory_data["facts"] = kept
             memory_data["window"] = []
@@ -624,25 +623,43 @@ class HeadlessPet:
                 veil_data = {}
             if isinstance(veil_data, dict):
                 symbols = veil_data.get("symbols") or {}
-                lines = [code + " = " + " ".join(str(x) for x in (entry.get("words") or []))
-                         for code, entry in list(symbols.items())[:64]]
+                codes = list(symbols)[:64]
+                lines = [str(i + 1) + ". " + code + " = " + " ".join(str(x) for x in (symbols[code].get("words") or []))
+                         for i, code in enumerate(codes)]
                 keep_codes = set(symbols)
                 if lines:
-                    out = ask_model("below are symbols of a private script, each as 'code = words'. "
+                    out = ask_model("below are numbered symbols of a private script, each as 'N. code = words'. "
                              "keep only the ones that name something real or useful; drop "
-                             "noise, private mythology and duplicates. reply with the codes to "
-                             "keep, one per line, and nothing else.\n\n" + "\n".join(lines))
-                    kept_codes = set(line.strip() for line in out.splitlines() if line.strip() in symbols)
-                    if kept_codes:
-                        keep_codes = kept_codes
-                veil_data["symbols"] = {code: entry for code, entry in symbols.items() if code in keep_codes and not re.search(
-                    r"(?i)\b(glyph|marrow|minted|mint|tongue|rot|slang|slag|sling)\b",
-                    " ".join(str(x) for x in (entry.get("words") or [])))}
+                             "noise, private mythology and duplicates. reply with only the numbers "
+                             "of the symbols to keep, like: keep 1, 2, 5 - and nothing else.\n\n" + "\n".join(lines))
+                    picks = {int(x) for x in re.findall(r"\d+", out or "") if 1 <= int(x) <= len(codes)}
+                    if picks:
+                        keep_codes = {codes[i - 1] for i in picks}
+                veil_data["symbols"] = {code: entry for code, entry in symbols.items() if code in keep_codes}
                 veil_data["promoted"] = {code: entry for code, entry in (veil_data.get("promoted") or {}).items() if code in veil_data["symbols"]}
-                veil_data["grams"] = dict(sorted(((code, entry) for code, entry in (veil_data.get("grams") or {}).items() if entry >= 2),
-                                          key=lambda x: -x[1])[:400])
+                grams = {code: entry for code, entry in (veil_data.get("grams") or {}).items() if entry >= 2}
+                contexts = veil_data.setdefault("gram_ctx", {})
+                counts = sorted(grams.values())
+                median = counts[len(counts) // 2] if counts else 0
+                loop_floor = max(8, 3 * median)
+                function_words = {"on", "of", "the", "and", "that", "is", "not", "in", "to", "a", "it", "as", "at", "o"}
+                for gram in list(grams):
+                    words = gram.split(" ∙ ")
+                    if grams[gram] >= loop_floor or (grams[gram] >= 6 and len(words) <= 2
+                            and all(w in function_words for w in words)):
+                        grams.pop(gram, None)
+                        contexts.pop(gram, None)
+                veil_data["grams"] = dict(sorted(grams.items(), key=lambda x: -x[1])[:400])
                 with open(os.path.join(REPO_DIR, "rot", ".veil"), "w", encoding="utf-8") as f:
                     json.dump(veil_data, f, ensure_ascii=False)
+
+            stop_services()
+            time.sleep(1)
+            ensure_services()
+            for _ in range(300):
+                if port_open(8474) and vessel_ready(8477):
+                    break
+                time.sleep(1)
         except Exception:
             pass
         self.brain["sleeping"] = False
@@ -884,7 +901,7 @@ class HeadlessPet:
         if self.tick_count % 10 == 0:
             self.check_face()
         if self.tick_count % 300 == 0:
-            self.energy = max(0.0, self.energy - 0.004)
+            self.energy = max(ENERGY_FLOOR, self.energy - 0.004)
             self.persist_vitals()
         if self.awaiting_dream and time.time() > self.brain.get("dream_deadline", 0) > 0:
             self.brain["dream_deadline"] = 0

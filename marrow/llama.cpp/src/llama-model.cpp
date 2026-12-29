@@ -4163,6 +4163,10 @@ bool llama_vocab_marrow_bake(const struct llama_model * model, llama_token clone
     }
 
     // the drift each ingredient inherits, quantized in the base coat, in place
+    std::vector<float> drift(n_embd, 0.0f);
+    for (int64_t i = 0; i < n_embd; i++) {
+        drift[i] = L[i] - M[i];
+    }
     bool sedimented = false;
     for (size_t s = 0; s < srcs->size(); s++) {
         const llama_token dst = (*srcs)[s];
@@ -4171,15 +4175,46 @@ bool llama_vocab_marrow_bake(const struct llama_model * model, llama_token clone
         }
         std::vector<float> nd(n_embd, 0.0f);
         for (int64_t i = 0; i < n_embd; i++) {
-            nd[i] = srows[s * n_embd + i] + (L[i] - M[i]);
+            nd[i] = srows[s * n_embd + i] + drift[i];
         }
         const size_t row_bytes = ggml_row_size(model->tok_embd->type, (size_t) n_embd);
         std::vector<char> q(row_bytes);
         ggml_quantize_chunk(model->tok_embd->type, nd.data(), q.data(), 0, 1, n_embd, nullptr);
         ggml_backend_tensor_set(model->tok_embd, q.data(), (size_t) dst * model->tok_embd->nb[1], row_bytes);
+        const_cast<llama_vocab &>(model->vocab).marrow_sediment_add((uint32_t) dst, drift.data(), n_embd);
         sedimented = true;
     }
     return sedimented;
+}
+
+// ⟡0007: replay the ledger's sediment section onto the pristine base coat,
+// so bake drift survives the process restart that wiped it before
+void llama_vocab_marrow_sediment_apply(const struct llama_model * model) {
+    if (model == nullptr || model->tok_embd == nullptr) {
+        return;
+    }
+    const int64_t n_embd = model->tok_embd->ne[0];
+    if (n_embd == 0) {
+        return;
+    }
+    const auto sediment = model->vocab.marrow_sediment_snapshot();
+    for (const auto & [id, drift] : sediment) {
+        if (drift.size() != (size_t) n_embd) {
+            continue;
+        }
+        llama_token tok = (llama_token) id;
+        std::vector<float> row(n_embd, 0.0f);
+        if (llama_model_get_tok_embd_rows(model, &tok, 1, row.data()) == 0) {
+            continue;
+        }
+        for (int64_t i = 0; i < n_embd; i++) {
+            row[i] += drift[i];
+        }
+        const size_t row_bytes = ggml_row_size(model->tok_embd->type, (size_t) n_embd);
+        std::vector<char> q(row_bytes);
+        ggml_quantize_chunk(model->tok_embd->type, row.data(), q.data(), 0, 1, n_embd, nullptr);
+        ggml_backend_tensor_set(model->tok_embd, q.data(), (size_t) id * model->tok_embd->nb[1], row_bytes);
+    }
 }
 
 uint32_t llama_vocab_marrow_count(const struct llama_model * model) {

@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 #include <memory>
+#include <unordered_map>
 
 // pre-tokenization types
 enum llama_vocab_pre_type {
@@ -160,6 +161,8 @@ struct llama_vocab {
     uint32_t marrow_sources_copy(llama_token id, llama_token * out, uint32_t max) const;
     bool marrow_save(const char * path) const;
     bool marrow_load(const char * path, int64_t n_embd);
+    void marrow_sediment_add(uint32_t base_id, const float * drift, int64_t n_embd);
+    std::unordered_map<uint32_t, std::vector<float>> marrow_sediment_snapshot() const;
     void marrow_lock() const;
     void marrow_unlock() const;
     void marrow_haunt_set(bool on, uint32_t topk) const;

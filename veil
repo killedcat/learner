@@ -696,6 +696,7 @@ if "marrow" not in _roundtrip_text or "mask" not in _roundtrip_text:
     raise SystemExit("✗ ∙ ⌇ ∙ ⊙⊙ (the round trip is broken)")
 
 CELL_DIR = os.path.join(REPO_DIR, "cell")
+os.makedirs(CELL_DIR, exist_ok=True)
 STEP_URL = os.environ.get("MEMBRANE_STEP", "")
 MINT_URL = os.environ.get("MEMBRANE_MINT", "") or STEP_URL                                               
 TOOLS = ("!run", "!read", "!write", "!fetch", "!web", "!open", "!mint", "!reward", "!train", "!remember", "!see", "!face")
@@ -882,13 +883,14 @@ def run_tool(act, veil_state, ids, shots=None, novel_sink=None):
     verb, arg = parts[0], (parts[1] if len(parts) > 1 else "")
     try:
         if verb == "run":
-            env = {"PATH": os.environ.get("PATH", ""), "SystemRoot": os.environ.get("SystemRoot", ""),
-                   "PATHEXT": os.environ.get("PATHEXT", "")}
+            os.makedirs(CELL_DIR, exist_ok=True)
+            env = dict(os.environ)
             q = subprocess.run(arg, shell=True, cwd=CELL_DIR, timeout=30, capture_output=True, text=True,
                                encoding="utf-8", errors="replace", env=env)
             output = ((q.stdout or "") + (q.stderr or "")).strip()[:2000]
             return "result: [" + str(q.returncode) + "] " + (output or "∅")
         if verb == "write":
+            os.makedirs(CELL_DIR, exist_ok=True)
             pieces = arg.split(" ", 1)
             name = pieces[0].strip()
             path = name if os.path.isabs(name) else os.path.join(CELL_DIR, os.path.basename(name))
@@ -900,7 +902,10 @@ def run_tool(act, veil_state, ids, shots=None, novel_sink=None):
             if not os.path.isabs(path):
                 q = os.path.join(CELL_DIR, os.path.basename(path))
                 path = q if os.path.exists(q) else os.path.join(REPO_DIR, path)
-            with open(path, encoding="utf-8") as f:
+            if os.path.isdir(path):
+                entries = sorted(os.listdir(path))
+                return "result: [" + str(len(entries)) + "] " + " ∙ ".join(entries[:200])
+            with open(path, encoding="utf-8", errors="replace") as f:
                 return "result: " + f.read(2000)
         if verb == "web":
             q = re.sub(r"[⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇∙\"'“”‘’]+", " ", arg)

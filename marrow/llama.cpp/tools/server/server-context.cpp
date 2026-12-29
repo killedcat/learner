@@ -1890,6 +1890,8 @@ private:
             if (llama_vocab_marrow_load(model_tgt, marrow_file.c_str())) {
                 SRV_INF("%s: restored %u marrow words from %s\n", __func__,
                         (unsigned) vocab->marrow_count(), marrow_file.c_str());
+                // replay persisted bake drift onto the base coat
+                llama_vocab_marrow_sediment_apply(model_tgt);
             }
         }
 

@@ -2506,6 +2506,7 @@ struct llama_vocab::impl {
     std::unordered_map<uint32_t, llama_token> marrow_woken;   // base id → woken clone id
     std::unordered_map<uint32_t, llama_token> marrow_wake_of; // clone id → base id
     std::unordered_map<llama_token, std::vector<llama_token>> marrow_sources; // clone id → the base words it was minted from
+    std::unordered_map<uint32_t, std::vector<float>> marrow_sediment; // base id → cumulative bake drift, fp32
     std::unordered_map<std::string, llama_token> marrow_tongue; // minted glyph coats: piece → twin id (the readable tongue)
     // the marrow is mutated by /mint and /step while decodes read it — the
     // mutex keeps a growing pad from being torn mid-feed
@@ -2531,6 +2532,8 @@ struct llama_vocab::impl {
     void marrow_add_row(llama_token id, const float * delta, int64_t n_embd);
     void marrow_snap_birth(llama_token id, const float * row, int64_t n_embd);
     bool marrow_birth_row(llama_token id, float * out, int64_t n_embd) const;
+    void marrow_sediment_add(uint32_t base_id, const float * drift, int64_t n_embd);
+    std::unordered_map<uint32_t, std::vector<float>> marrow_sediment_snapshot() const;
     bool marrow_save(const char * path) const;
     bool marrow_load(const char * path, int64_t n_embd);
     void marrow_dream_apply(llama_token id, const float * delta, float eta, int64_t n_embd);
@@ -5100,6 +5103,11 @@ bool llama_vocab::impl::marrow_save(const char * path) const {
     for (const auto & [piece, id] : marrow_dead) {
         ok = ok && wu32((uint32_t) piece.size()) && w(piece.data(), piece.size()) && wu32((uint32_t) id);
     }
+    ok = ok && wu32(1);
+    ok = ok && wu32((uint32_t) marrow_sediment.size());
+    for (const auto & [id, drift] : marrow_sediment) {
+        ok = ok && wu32(id) && w(drift.data(), drift.size() * sizeof(float));
+    }
     return fclose(f) == 0 && ok;
 }
 
@@ -5228,6 +5236,23 @@ bool llama_vocab::impl::marrow_load(const char * path, int64_t n_embd) {
             }
         }
     }
+    uint32_t sed = 0;
+    if (ru32(sed) && sed == 1) {
+        uint32_t n_sed = 0;
+        if (ru32(n_sed)) {
+            for (uint32_t i = 0; i < n_sed; ++i) {
+                uint32_t id = 0;
+                if (!ru32(id) || id >= n_base) {
+                    break;
+                }
+                std::vector<float> drift((size_t) embd, 0.0f);
+                if (!r(drift.data(), drift.size() * sizeof(float))) {
+                    break;
+                }
+                marrow_sediment[id] = std::move(drift);
+            }
+        }
+    }
     fclose(f);
 
     for (uint32_t k = 0; k < count; ++k) {
@@ -5259,6 +5284,14 @@ bool llama_vocab::impl::marrow_load(const char * path, int64_t n_embd) {
 
 bool llama_vocab::marrow_save(const char * path) const {
     return pimpl->marrow_save(path);
+}
+
+void llama_vocab::marrow_sediment_add(uint32_t base_id, const float * drift, int64_t n_embd) {
+    pimpl->marrow_sediment_add(base_id, drift, n_embd);
+}
+
+std::unordered_map<uint32_t, std::vector<float>> llama_vocab::marrow_sediment_snapshot() const {
+    return pimpl->marrow_sediment_snapshot();
 }
 
 void llama_vocab::impl::marrow_dream_apply(llama_token id, const float * delta, float eta, int64_t n_embd) {
@@ -5306,6 +5339,27 @@ void llama_vocab::impl::marrow_renormalize(float alpha, int64_t n_embd) {
             row[i] -= alpha * (row[i] - mean[i]);
         }
     }
+}
+
+// the drift bake has pushed into the base coat, accumulated so a fresh load
+// can replay it; empty until the ledger carries the sediment section
+void llama_vocab::impl::marrow_sediment_add(uint32_t base_id, const float * drift, int64_t n_embd) {
+    std::lock_guard<std::mutex> lk(marrow_mu);
+    if (n_embd <= 0 || marrow_n_embd != n_embd) {
+        return;
+    }
+    std::vector<float> & acc = marrow_sediment[base_id];
+    if (acc.size() != (size_t) n_embd) {
+        acc.assign((size_t) n_embd, 0.0f);
+    }
+    for (int64_t i = 0; i < n_embd; ++i) {
+        acc[i] += drift[i];
+    }
+}
+
+std::unordered_map<uint32_t, std::vector<float>> llama_vocab::impl::marrow_sediment_snapshot() const {
+    std::lock_guard<std::mutex> lk(marrow_mu);
+    return marrow_sediment;
 }
 
 void llama_vocab::impl::marrow_empty_row(llama_token id) {
