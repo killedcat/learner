@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""glimbo diary - a read-only dashboard of the creature's insides.
+
+no controls, no levers. just what he is right now.
+
+usage:
+    python -X utf8 diary [--once] [--port 8478] [--no-open]
+"""
+import atexit
+import json
+import os
+import re
+import socket
+import sys
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+ROT_DIR = os.path.join(REPO_DIR, "rot")
+LOG_PATH = os.path.join(REPO_DIR, "glimbo.log")
+ERR_LOG_PATH = os.path.join(REPO_DIR, "glimbo.err.log")
+CTRL_PORT = int(os.environ.get("MEMBRANE_CTRL", "8479"))
+VESSEL_URL = os.environ.get("MEMBRANE_VESSEL", "http://127.0.0.1:8477").rstrip("/")
+DIARY_PORT = int(os.environ.get("MEMBRANE_DIARY", "8478"))
+REFRESH_SECS = 10
+LOOP_GRAMS = ("of ∙ on", "on ∙ of", "of ∙ the", "on ∙ the")
+
+
+def read_text(path, limit=None):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read(limit) if limit else f.read()
+    except OSError:
+        return ""
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+class CtrlLink:
+    """one persistent control-port connection, like a real leash client,
+    so the tether never goes slack between refreshes"""
+
+    def __init__(self):
+        self.sock = None
+        self.buf = b""
+        self.lock = threading.Lock()
+
+    def _connect(self):
+        self.sock = socket.create_connection(("127.0.0.1", CTRL_PORT), timeout=3)
+        self.sock.settimeout(2.5)
+        self.buf = b""
+        deadline = time.time() + 3
+        while time.time() < deadline and b"\x01ready" not in self.buf:
+            try:
+                chunk = self.sock.recv(65536)
+            except socket.timeout:
+                break
+            if not chunk:
+                raise OSError("ctrl closed during greeting")
+            self.buf += chunk
+
+    def state(self):
+        with self.lock:
+            for _ in range(2):
+                try:
+                    if self.sock is None:
+                        self._connect()
+                    self.buf = b""
+                    self.sock.sendall(b"\x01state\n")
+                    deadline = time.time() + 3
+                    while time.time() < deadline:
+                        if b"\n" in self.buf:
+                            lines = self.buf.split(b"\n")
+                            self.buf = lines[-1]
+                            for line in lines[:-1]:
+                                if line.startswith(b"\x01{"):
+                                    return json.loads(line[1:].decode("utf-8", "replace"))
+                        chunk = self.sock.recv(65536)
+                        if not chunk:
+                            raise OSError("ctrl closed")
+                        self.buf += chunk
+                    return None
+                except (OSError, ValueError):
+                    try:
+                        self.sock.close()
+                    except OSError:
+                        pass
+                    self.sock = None
+            return None
+
+    def close(self):
+        with self.lock:
+            if self.sock is not None:
+                try:
+                    self.sock.sendall(b"/detach\n")
+                    self.sock.close()
+                except OSError:
+                    pass
+                self.sock = None
+
+
+CTRL = CtrlLink()
+atexit.register(CTRL.close)
+
+
+def port_open(port):
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=1.5)
+        s.close()
+        return True
+    except OSError:
+        return False
+
+
+def stars_count():
+    try:
+        body = json.dumps({"min_sim": -1, "k": 1}).encode("utf-8")
+        req = urllib.request.Request(VESSEL_URL + "/stars", data=body,
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=6) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+        return len(data.get("stars") or [])
+    except Exception:
+        return None
+
+
+def dream_report():
+    try:
+        with urllib.request.urlopen(VESSEL_URL + "/dream", timeout=6) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
+def tail_lines(path, n):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read().splitlines()[-n:]
+    except OSError:
+        return []
+
+
+def collect():
+    pet = read_json(os.path.join(ROT_DIR, ".pet"))
+    state = CTRL.state() or {}
+    veil = read_json(os.path.join(ROT_DIR, ".veil"))
+    memory = read_json(os.path.join(ROT_DIR, ".memory"))
+    fasc = read_json(os.path.join(ROT_DIR, ".fascinations"))
+    webseen = read_json(os.path.join(ROT_DIR, ".webseen"))
+
+    opened = read_json(os.path.join(ROT_DIR, ".opened"))
+    if not isinstance(opened, list):
+        opened = []
+
+    grams = veil.get("grams") or {}
+    top_grams = sorted(grams.items(), key=lambda kv: -kv[1])[:12]
+    loops_present = [g for g in LOOP_GRAMS if g in grams]
+
+    symbols = veil.get("symbols") or {}
+    fasc_words = sorted((fasc.get("words") or {}).items(), key=lambda kv: -kv[1])[:10]
+
+    log_lines = tail_lines(LOG_PATH, 80)
+    log_text = "\n".join(log_lines)
+    model = None
+    m = re.search(r"vessel waking: (\S+\.gguf)", log_text)
+    if m:
+        model = m.group(1)
+
+    sleeps = []
+    for line in log_lines:
+        tm = re.match(r"\[(\d\d:\d\d:\d\d)\] (.*)", line)
+        if not tm:
+            continue
+        t, body = tm.groups()
+        for kind, marker in (("drift", "sleep review"), ("wake", "vessel waking"),
+                             ("pruned", "memory pruned"), ("err", "SYSTEM ERROR")):
+            if marker in body:
+                sleeps.append((t, kind, body.strip()[:80]))
+
+    marrow = []
+    models_dir = os.path.join(REPO_DIR, "crack", "models")
+    try:
+        for name in sorted(os.listdir(models_dir)):
+            if name.endswith(".marrow"):
+                p = os.path.join(models_dir, name)
+                marrow.append((name, os.path.getsize(p)))
+    except OSError:
+        pass
+
+    face = ""
+    try:
+        face = read_text(os.path.join(ROT_DIR, ".face")).strip()
+    except Exception:
+        pass
+
+    return {
+        "now": time.time(),
+        "state": state,
+        "pet": pet,
+        "face": face,
+        "model": model,
+        "veil": {
+            "count": veil.get("count"),
+            "mint": veil.get("mint"),
+            "grams": len(grams),
+            "gram_ctx": len(veil.get("gram_ctx") or {}),
+            "symbols": [{"code": c, "words": e.get("words") or []}
+                        for c, e in symbols.items()],
+        },
+        "grams": top_grams,
+        "loops_present": loops_present,
+        "memory_facts": (memory.get("facts") or [])[-14:],
+        "memory_window": len(memory.get("window") or []),
+        "fascinations": fasc_words,
+        "fasc_symbols": len(fasc.get("symbols") or {}),
+        "webseen": (webseen.get("urls") or [])[-10:],
+        "opened": opened[-12:],
+        "errors": tail_lines(os.path.join(ROT_DIR, ".errors"), 6),
+        "log": log_lines[-45:],
+        "sleep_events": sleeps[-10:],
+        "services": {
+            "vessel(8477)": port_open(8477),
+            "veil(8474)": port_open(8474),
+            "glass(8476)": port_open(8476),
+            "ctrl(8479)": port_open(CTRL_PORT),
+        },
+        "stars": stars_count(),
+        "dream": dream_report(),
+        "marrow": marrow,
+        "dose": read_text(os.path.join(ROT_DIR, ".dose")).strip(),
+    }
+
+
+def esc(x):
+    return (str(x).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;"))
+
+
+def bar(v, vmax, color="#7ec8a9"):
+    pct = 0
+    if vmax and v is not None:
+        pct = max(0, min(100, 100 * float(v) / vmax))
+    return ('<div class="bar"><div class="fill" style="width:{:.0f}%;background:{}"></div></div>'
+            .format(pct, color))
+
+
+def render(data):
+    st = data.get("state") or {}
+    pet = data.get("pet") or {}
+    veil = data.get("veil") or {}
+    dream = data.get("dream") or {}
+    engine = (dream.get("engine") or {})
+    face = data.get("face") or st.get("face") or "?"
+    name = st.get("name", "glimbo")
+
+    def badge(ok, label):
+        color = "#7ec8a9" if ok else "#c86a6a"
+        return '<span class="badge" style="border-color:{};color:{}">{} {}</span>'.format(
+            color, color, "●" if ok else "○", label)
+
+    status = []
+    if st:
+        if st.get("sleeping"):
+            status.append(badge(True, "sleeping"))
+        elif st.get("busy"):
+            status.append(badge(True, "busy"))
+        else:
+            status.append(badge(True, "idle"))
+        if st.get("ko"):
+            status.append(badge(False, "ko"))
+    svc_html = " ".join(badge(v, k) for k, v in (data.get("services") or {}).items())
+
+    energy = st.get("energy", pet.get("energy"))
+    sleepy = st.get("sleepy", pet.get("sleepy"))
+    heat = st.get("heat", 0)
+    bond = st.get("bond", pet.get("bond"))
+    beats = st.get("beats", pet.get("beats"))
+
+    loop_ok = not data.get("loops_present")
+    loop_badge = badge(loop_ok, "loop escaped" if loop_ok else "loop present")
+
+    grams_html = ""
+    gmax = max((v for _, v in data.get("grams") or []), default=1) or 1
+    for g, v in data.get("grams") or []:
+        grams_html += '<div class="row"><span class="k">{}</span>{}<span class="v">{}</span></div>'.format(
+            esc(g), bar(v, gmax, "#8a7ec8"), v)
+
+    fas_html = ""
+    fmax = max((v for _, v in data.get("fascinations") or []), default=1) or 1
+    for w, v in data.get("fascinations") or []:
+        fas_html += '<div class="row"><span class="k">{}</span>{}<span class="v">{:.2f}</span></div>'.format(
+            esc(w), bar(v, fmax, "#c8a97e"), v)
+
+    sym_html = ""
+    for s in veil.get("symbols") or []:
+        sym_html += '<div class="sym"><span class="code">{}</span> = {}</div>'.format(
+            esc(s["code"]), esc(" ∙ ".join(s["words"])))
+    if not sym_html:
+        sym_html = '<div class="dim">∅ no active symbols</div>'
+
+    facts_html = ""
+    for i, f in enumerate(reversed(data.get("memory_facts") or []), 1):
+        facts_html += '<div class="fact">{}</div>'.format(esc(f))
+    if not facts_html:
+        facts_html = '<div class="dim">∅ no facts</div>'
+
+    log_html = "\n".join(esc(x) for x in (data.get("log") or []))
+    err_html = "\n".join(esc(x) for x in (data.get("errors") or []))
+    sleep_html = ""
+    for t, kind, body in reversed(data.get("sleep_events") or []):
+        sleep_html += '<div class="ev"><span class="t">{}</span> <span class="k{}">{}</span> {}</div>'.format(
+            t, kind, esc(kind), esc(body))
+    web_html = ""
+    for u in reversed(data.get("webseen") or []):
+        web_html += '<div class="fact">{}</div>'.format(esc(u))
+    opened_html = ""
+    for entry in reversed(data.get("opened") or []):
+        if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+            when = time.strftime("%H:%M:%S", time.localtime(entry[0]))
+            opened_html += '<div class="ev"><span class="t">{}</span> <span class="kopen">open</span> {}</div>'.format(
+                when, esc(entry[1]))
+    if not opened_html:
+        opened_html = '<div class="dim">∅ nothing opened headlessly yet</div>'
+    marrow_html = ""
+    for fname, size in data.get("marrow") or []:
+        marrow_html += '<div class="row"><span class="k">{}</span><span class="v">{:.2f} MB</span></div>'.format(
+            esc(fname), size / 1048576)
+
+    seeds = " ∙ ".join(str(x) for x in (st.get("seeds") or []))
+
+    html = """<!doctype html><html><head><meta charset="utf-8">
+<title>{name} ∙ diary</title><meta http-equiv="refresh" content="{refresh}">
+<style>
+body{{background:#14141a;color:#cfcfe6;font-family:ui-monospace,Consolas,monospace;margin:0;padding:18px;font-size:13px}}
+h1{{font-size:17px;margin:0 0 4px}} h2{{font-size:12px;color:#8a8ab0;text-transform:uppercase;letter-spacing:.12em;margin:0 0 8px}}
+.wrap{{max-width:1280px;margin:0 auto}}
+.top{{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px}}
+.badge{{border:1px solid #333;border-radius:10px;padding:2px 9px;font-size:11px}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:12px}}
+.card{{background:#1b1b24;border:1px solid #2a2a38;border-radius:10px;padding:12px 14px;min-height:70px}}
+.k{{color:#9a9ac4}} .v{{color:#e6e6f5;float:right}} .dim{{color:#66667f}}
+.row{{display:flex;align-items:center;gap:8px;margin:3px 0}}
+.row .k{{flex:0 0 40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+.bar{{flex:1;height:7px;background:#262633;border-radius:4px;overflow:hidden}}
+.fill{{height:100%}} .v2{{flex:0 0 3.2em;text-align:right}}
+.big{{font-size:26px;color:#e6e6f5}} .gauge{{margin:7px 0}}
+.gauge .row .v{{float:none}}
+.sym{{margin:3px 0}} .code{{color:#c8a97e}}
+.fact{{margin:3px 0;color:#b9b9d8;overflow-wrap:anywhere}}
+.ev{{margin:2px 0}} .ev .t{{color:#66667f}} .ev .kdrift{{color:#8a7ec8}} .ev .kwake,.ev .kpruned{{color:#7ec8a9}} .ev .kerr{{color:#c86a6a}}
+pre{{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;color:#a8a8cc;font-size:12px;max-height:340px;overflow-y:auto}}
+.gauge .bar{{width:100%}}
+</style></head><body><div class="wrap">
+<div class="top"><h1>📓 {name}</h1>
+{status}{svc}{loop_badge}
+<span class="badge">face ∙ {face}</span><span class="badge">seeds ∙ {seeds}</span>
+<span class="badge dim">{time}</span></div>
+<div class="grid">
+<div class="card"><h2>vitals</h2>
+<div class="gauge"><div class="row"><span class="k">energy</span>{bar_e}<span class="v2">{energy}</span></div></div>
+<div class="gauge"><div class="row"><span class="k">sleepy</span>{bar_s}<span class="v2">{sleepy}</span></div></div>
+<div class="gauge"><div class="row"><span class="k">heat</span>{bar_h}<span class="v2">{heat}</span></div></div>
+<div class="row"><span class="k">bond</span><span class="v">{bond}</span></div>
+<div class="row"><span class="k">beats</span><span class="v">{beats}</span></div>
+<div class="row"><span class="k">dose</span><span class="v">{dose}</span></div>
+<div class="row"><span class="k">model</span><span class="v" style="font-size:11px">{model}</span></div>
+</div>
+<div class="card"><h2>mind ∙ veil</h2>
+<div class="row"><span class="k">mints</span><span class="v">{mint}</span></div>
+<div class="row"><span class="k">beats counted</span><span class="v">{count}</span></div>
+<div class="row"><span class="k">grams</span><span class="v">{ng}</span></div>
+<div class="row"><span class="k">gram contexts</span><span class="v">{gctx}</span></div>
+<div class="row"><span class="k">live marrow stars</span><span class="v">{stars}</span></div>
+<h2 style="margin-top:10px">active symbols</h2>{sym_html}
+</div>
+<div class="card"><h2>top grams</h2>{grams_html}</div>
+<div class="card"><h2>fascinations</h2>{fas_html}<div class="dim" style="margin-top:6px">{nfsym} symbol fixations</div></div>
+<div class="card"><h2>memory ∙ kept facts</h2><div class="dim">window: {window} lines</div>{facts_html}</div>
+<div class="card"><h2>sleep diary</h2>{sleep_html}</div>
+<div class="card"><h2>what he's reading</h2>{web_html}</div>
+<div class="card"><h2>opened pages ∙ headless</h2>{opened_html}</div>
+<div class="card"><h2>marrow sidecars</h2>{marrow_html}
+<div class="row" style="margin-top:8px"><span class="k">dream engine</span><span class="v">{dream_on}</span></div>
+<div class="row"><span class="k">dream cycles</span><span class="v">{dcycles}</span></div>
+<div class="row"><span class="k">baked this session</span><span class="v">{dbaked}</span></div></div>
+<div class="card" style="grid-column:1/-1"><h2>the stream ∙ last lines</h2><pre>{log}</pre></div>
+<div class="card" style="grid-column:1/-1"><h2>errors</h2><pre style="max-height:120px">{err}</pre></div>
+</div></div></body></html>"""
+
+    dream_on = "?"
+    dcycles = dbaked = "?"
+    if engine:
+        dream_on = "on" if engine.get("enabled") else "off"
+        last_cycle = engine.get("last_cycle") or {}
+        dcycles = last_cycle.get("cycle", "?")
+        dbaked = last_cycle.get("baked", "?")
+
+    return html.format(
+        name=esc(name), refresh=REFRESH_SECS, status="".join(status), svc=svc_html,
+        loop_badge=loop_badge, face=esc(face), seeds=esc(seeds),
+        time=time.strftime("%Y-%m-%d %H:%M:%S"),
+        bar_e=bar(energy, 1), energy=energy, bar_s=bar(sleepy, 1), sleepy=sleepy,
+        bar_h=bar(heat, 1), heat=heat, bond=bond, beats=beats,
+        dose=data.get("dose") or "?", model=esc(data.get("model") or "?"),
+        mint=veil.get("mint"), count=veil.get("count"),
+        ng=veil.get("grams"), gctx=veil.get("gram_ctx"),
+        stars=data.get("stars") if data.get("stars") is not None else "?",
+        sym_html=sym_html, grams_html=grams_html, fas_html=fas_html,
+        nfsym=data.get("fasc_symbols", 0), window=data.get("memory_window", 0),
+        facts_html=facts_html, sleep_html=sleep_html or '<div class="dim">∅</div>',
+        web_html=web_html or '<div class="dim">∅</div>',
+        opened_html=opened_html,
+        marrow_html=marrow_html or '<div class="dim">∅</div>',
+        dream_on=dream_on, dcycles=dcycles, dbaked=dbaked,
+        log=log_html, err=err_html)
+
+
+class Diary(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path in ("/", "/index.html"):
+            body = render(collect()).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/data":
+            body = json.dumps(collect(), ensure_ascii=False, default=str).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+def main():
+    args = sys.argv[1:]
+    once = "--once" in args
+    no_open = "--no-open" in args
+    if "--port" in args:
+        global DIARY_PORT
+        DIARY_PORT = int(args[args.index("--port") + 1])
+    if once:
+        data = collect()
+        st = data.get("state") or {}
+        print("name      ", st.get("name"), "· face", data.get("face") or st.get("face"))
+        print("energy    ", st.get("energy", "?"), "· sleepy", st.get("sleepy"),
+              "· heat", st.get("heat"), "· bond", st.get("bond"), "· beats", st.get("beats"))
+        print("status    ", "sleeping" if st.get("sleeping") else
+              ("busy" if st.get("busy") else "idle"),
+              "· seeds", " ∙ ".join(str(x) for x in (st.get("seeds") or [])))
+        print("veil      ", "mints", data["veil"]["mint"], "· grams", data["veil"]["grams"],
+              "· ctx", data["veil"]["gram_ctx"], "· symbols", len(data["veil"]["symbols"]))
+        print("loops     ", "escaped" if not data["loops_present"] else "present: " + ", ".join(data["loops_present"]))
+        print("facts     ", len(data["memory_facts"]), "· stars", data.get("stars"))
+        print("top grams ", ", ".join("{}×{}".format(v, g) for g, v in (data.get("grams") or [])[:6]))
+        return
+    url = "http://127.0.0.1:{}".format(DIARY_PORT)
+    print("📓 glimbo diary at {}  (ctrl-c to close)".format(url))
+    if not no_open:
+        try:
+            os.startfile(url)  # windows: open the default browser
+        except Exception:
+            pass
+    ThreadingHTTPServer(("127.0.0.1", DIARY_PORT), Diary).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
