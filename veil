@@ -318,6 +318,19 @@ def dedupe_result(res, novel_sink, url=""):
         novel_sink.append(1)
     return res
 
+def tools_text():
+    """the tool registry plus whatever he has written about his tools himself;
+    notes live in the cell, so they survive restarts and prunes"""
+    text = SYSTEM_TOOLS_TEXT.strip()
+    try:
+        with open(os.path.join(CELL_DIR, "tools.md"), encoding="utf-8", errors="replace") as f:
+            notes = f.read().strip()
+    except OSError:
+        notes = ""
+    if notes:
+        text += "\n\nyour own notes about your tools: " + notes[:800]
+    return text
+
 def read_intox():
     try:
         with open(INTOX_PATH, encoding="utf-8") as f:
@@ -699,14 +712,24 @@ CELL_DIR = os.path.join(REPO_DIR, "cell")
 os.makedirs(CELL_DIR, exist_ok=True)
 STEP_URL = os.environ.get("MEMBRANE_STEP", "")
 MINT_URL = os.environ.get("MEMBRANE_MINT", "") or STEP_URL                                               
-TOOLS = ("!run", "!read", "!write", "!fetch", "!web", "!open", "!mint", "!reward", "!train", "!remember", "!see", "!face")
+TOOLS = ("!run", "!read", "!write", "!fetch", "!web", "!open", "!mint", "!reward", "!train", "!remember", "!see", "!face", "!dose")
+SUBSTANCES = {
+    "warm":      {"temp": 1.3, "dose": 0.55},
+    "flat":      {"temp": 0.75, "minp": 0.2},
+    "noisy":     {"temp": 1.5, "xtc": 0.8},
+    "brief":     {"temp": 0.8, "len": 220},
+    "nonrepeat": {"rep": 1.45},
+    "focused":   {"temp": 0.35, "minp": 0.02},
+    "tongue":    {"tongue": True, "temp": 1.0},
+}
+DOSE_SECS = 150.0
 MOODS = ("neutral", "happy", "sad", "angry", "curious", "smug", "scared", "sleepy")
 SYSTEM_TOOLS_TEXT = ("you are " + CREATURE_NAME + ", a local assistant running on a windows desktop. "
        "tools, one per line, starting with ! (no backticks): !web <query> · !fetch <url> · "
        + ("" if COWARD else "!run <command> · ") + "!read <file> · " + ("" if COWARD else "!write <file> <text> · ") + "!remember <fact> · !face <mood> · "
        "!open <url> · "
        + ("!see · " if EYES_ENABLED else "") +
-       "!mint <word> <word> · !reward <n> · !train. !more continues your own message. "
+       "!mint <word> <word> · !reward <n> · !train · !dose <warm|flat|noisy|brief|nonrepeat|focused|tongue|sober>. !more continues your own message. "
        + ("!see shows you the screen. " if EYES_ENABLED else "") +
        ("" if COWARD else
        "!run is a real shell in the cell directory - use it freely for anything you want to do: "
@@ -1189,6 +1212,32 @@ def run_tool(act, veil_state, ids, shots=None, novel_sink=None):
             except OSError:
                 pass
             return dedupe_result("result: " + text, novel_sink, url)
+        if verb == "dose":
+            name = arg.strip().lower().split()[0] if arg.strip() else ""
+            if name == "sober":
+                try:
+                    os.remove(INTOX_PATH)
+                    return "result: ✓ sober ∙ the noise settles"
+                except OSError:
+                    return "result: ✓ already sober"
+            if name not in SUBSTANCES:
+                return "result: ✗ ∙ substances: " + " ∙ ".join(sorted(SUBSTANCES))
+            try:
+                with open(INTOX_PATH, encoding="utf-8") as f:
+                    cur = json.load(f)
+                if float(cur.get("until", 0)) > time.time():
+                    return "result: already " + str(cur.get("name", "?")) + " for " + str(int(float(cur["until"]) - time.time())) + "s"
+            except (OSError, ValueError, TypeError):
+                pass
+            mix = dict(SUBSTANCES[name])
+            mix["name"] = name
+            mix["until"] = time.time() + DOSE_SECS
+            try:
+                with open(INTOX_PATH, "w", encoding="utf-8") as f:
+                    json.dump(mix, f, ensure_ascii=False)
+            except OSError:
+                return "result: ✗ ∙ the cabinet is locked"
+            return "result: ✓ " + name + " ∙ " + str(int(DOSE_SECS)) + "s"
         if verb == "face":
             mood = (arg.strip().split()[0].lower() if arg.strip() else "").strip(".,!?")
             if mood not in MOODS:
@@ -1255,8 +1304,29 @@ def run_tool(act, veil_state, ids, shots=None, novel_sink=None):
     except Exception as error:
         return "result: ✗ " + repr(error)[:300]
 
+TOOLLOG_PATH = os.path.join(REPO_DIR, "rot", ".toollog")
+TOOLLOG_LOCK = threading.Lock()
+
 def record_log(activity_log):
-    pass
+    """persist tool activity so the diary can show his last tool calls"""
+    if not activity_log:
+        return
+    try:
+        with TOOLLOG_LOCK:
+            entries = []
+            try:
+                with open(TOOLLOG_PATH, encoding="utf-8") as f:
+                    entries = json.load(f)
+            except (OSError, ValueError):
+                entries = []
+            if not isinstance(entries, list):
+                entries = []
+            entries.append({"t": round(time.time(), 2),
+                            "log": [str(x)[:300] for x in activity_log]})
+            with open(TOOLLOG_PATH, "w", encoding="utf-8") as f:
+                json.dump(entries[-100:], f, ensure_ascii=False)
+    except OSError:
+        pass
 
 class VeilHandler(BaseHTTPRequestHandler):
     def respond(self, a, b, c):
@@ -1411,7 +1481,7 @@ class VeilHandler(BaseHTTPRequestHandler):
                     else:
                         user_content = context
                     upstream_body = json.dumps({"model": "qwen3:4b-instruct",
-                                     "messages": [{"role": "system", "content": SYSTEM_TOOLS_TEXT.strip()}, {"role": "user", "content": user_content}],
+                                     "messages": [{"role": "system", "content": tools_text()}, {"role": "user", "content": user_content}],
                                      "temperature": max(MIN_TEMP, float(intox.get("temp", DEFAULT_TEMP))),
                                      "repeat_penalty": float(intox.get("rep", 1.18 + 0.12*attempt)),
                                      "presence_penalty": 0.55,
@@ -1596,7 +1666,7 @@ class VeilHandler(BaseHTTPRequestHandler):
                     else:
                         user_content = context
                     upstream_body = json.dumps({"model": "qwen3:4b-instruct",
-                                     "messages": [{"role": "system", "content": SYSTEM_TOOLS_TEXT.strip()}, {"role": "user", "content": user_content}],
+                                     "messages": [{"role": "system", "content": tools_text()}, {"role": "user", "content": user_content}],
                                      "temperature": max(MIN_TEMP, float(intox.get("temp", DEFAULT_TEMP))),
                                      "repeat_penalty": float(intox.get("rep", 1.18 + 0.12*attempt)),
                                      "presence_penalty": 0.55,

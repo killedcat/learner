@@ -324,6 +324,9 @@ def collect():
 
     trace = read_json(os.path.join(ROT_DIR, ".trace"))
     fas_meta = fasc.get("meta") or {}
+    toollog = read_json(os.path.join(ROT_DIR, ".toollog"))
+    if not isinstance(toollog, list):
+        toollog = []
 
     grams = veil.get("grams") or {}
     top_grams = sorted(grams.items(), key=lambda kv: -kv[1])[:12]
@@ -390,6 +393,7 @@ def collect():
         "glosses": glosses,
         "fas_meta": fas_meta,
         "trace": trace,
+        "toollog": toollog[-12:],
         "webseen": (webseen.get("urls") or [])[-10:],
         "opened": opened[-12:],
         "errors": tail_lines(os.path.join(ROT_DIR, ".errors"), 6),
@@ -540,6 +544,16 @@ def render(data):
     else:
         trace_html = '<div class="dim">∅ no chain traced yet</div>'
 
+    tools_html = ""
+    for entry in reversed(data.get("toollog") or []):
+        when = time.strftime("%H:%M:%S", time.localtime(entry.get("t") or 0))
+        lines = entry.get("log") or []
+        body = "<br>".join(esc(x) for x in lines[:3])
+        tools_html += ('<div class="ev"><span class="t">{}</span> {}</div>'
+                       .format(when, body))
+    if not tools_html:
+        tools_html = '<div class="dim">∅ no tool calls since the last restart</div>'
+
     seeds = " ∙ ".join(str(x) for x in (st.get("seeds") or []))
 
     html = """<!doctype html><html><head><meta charset="utf-8">
@@ -594,6 +608,7 @@ pre{{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;color:#a8a8cc;font-siz
 <div class="card"><h2>what he's reading</h2>{web_html}</div>
 <div class="card"><h2>opened pages ∙ headless</h2>{opened_html}</div>
 <div class="card"><h2>mind depth ∙ chain tracer</h2>{trace_html}</div>
+<div class="card"><h2>tool calls ∙ last actions</h2>{tools_html}</div>
 <div class="card"><h2>marrow sidecars</h2>{marrow_html}
 <div class="row" style="margin-top:8px"><span class="k">dream engine</span><span class="v">{dream_on}</span></div>
 <div class="row"><span class="k">dream cycles</span><span class="v">{dcycles}</span></div>
@@ -626,6 +641,7 @@ pre{{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;color:#a8a8cc;font-siz
         web_html=web_html or '<div class="dim">∅</div>',
         opened_html=opened_html,
         trace_html=trace_html,
+        tools_html=tools_html,
         marrow_html=marrow_html or '<div class="dim">∅</div>',
         dream_on=dream_on, dcycles=dcycles, dbaked=dbaked,
         log=log_html, err=err_html)
@@ -675,6 +691,9 @@ def main():
               "· ctx", data["veil"]["gram_ctx"], "· symbols", len(data["veil"]["symbols"]))
         print("loops     ", "escaped" if not data["loops_present"] else "present: " + ", ".join(data["loops_present"]))
         print("facts     ", len(data["memory_facts"]), "· stars", data.get("stars"))
+        for entry in reversed((data.get("toollog") or [])[-4:]):
+            when = time.strftime("%H:%M:%S", time.localtime(entry.get("t") or 0))
+            print("  tool    {}  {}".format(when, " | ".join(str(x)[:110] for x in (entry.get("log") or [])[:2])))
         print("top grams ", ", ".join("{}×{}".format(v, g) for g, v in (data.get("grams") or [])[:6]))
         tr = data.get("trace") or {}
         if tr:
