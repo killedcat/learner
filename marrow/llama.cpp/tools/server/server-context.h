@@ -151,6 +151,7 @@ struct server_routes {
     server_http_context::handler_t post_marrow_dissolve;
     server_http_context::handler_t post_marrow_plant;
     server_http_context::handler_t post_marrow_wear;
+    server_http_context::handler_t post_marrow_trace;
     server_http_context::handler_t post_embeddings;
     server_http_context::handler_t post_embeddings_oai;
     server_http_context::handler_t post_rerank;

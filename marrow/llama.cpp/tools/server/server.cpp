@@ -244,6 +244,7 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/stars",                    ex_wrapper(routes.post_marrow_stars));
     ctx_http.post("/dissolve",                 ex_wrapper(routes.post_marrow_dissolve));
     ctx_http.post("/wear",                     ex_wrapper(routes.post_marrow_wear));
+    ctx_http.post("/trace",                    ex_wrapper(routes.post_marrow_trace));
     ctx_http.post("/plant",                    ex_wrapper(routes.post_marrow_plant));
     ctx_http.post("/apply-template",           ex_wrapper(routes.post_apply_template));
     // token counting

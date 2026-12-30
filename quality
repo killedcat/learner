@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""quality - fit glimbo's personal reasoning-quality space.
+
+takes the contrastive covariance accumulated by veil (rot/.quality_acc.npz:
+clean replies vs punished ones), builds TRACED's discriminative subspace
+S = C_pos/n_pos - lambda * C_neg/n_neg, and keeps its top eigenvectors in
+rot/.quality_space.npz. once fitted, veil scores replies by their posterior
+in this space instead of the hand-written chain formula.
+
+usage:
+    python -X utf8 quality [--k 8]
+"""
+import os
+import sys
+
+REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+ACC_PATH = os.path.join(REPO_DIR, "rot", ".quality_acc.npz")
+SPACE_PATH = os.path.join(REPO_DIR, "rot", ".quality_space.npz")
+
+def main():
+    try:
+        import numpy as np
+    except ImportError:
+        print("numpy missing"); return 1
+    k = 8
+    if "--k" in sys.argv:
+        k = int(sys.argv[sys.argv.index("--k") + 1])
+    if not os.path.exists(ACC_PATH):
+        print("no accumulator yet - veil needs to record traces first"); return 1
+    z = np.load(ACC_PATH)
+    n_pos, n_neg = int(z["n_pos"]), int(z["n_neg"])
+    if n_pos < 10 or n_neg < 10:
+        print("not enough contrast yet: {} clean vs {} punished (need 10+10)".format(n_pos, n_neg))
+        return 1
+    C_pos = z["C_pos"].astype(np.float64) / n_pos
+    C_neg = z["C_neg"].astype(np.float64) / n_neg
+    lam = (np.linalg.norm(C_pos, "fro") / max(1e-12, np.linalg.norm(C_neg, "fro")))
+    S = C_pos - lam * C_neg
+    print("S: {} eigendecomposing (this can take a minute) ...".format(S.shape))
+    vals, vecs = np.linalg.eigh(S)
+    order = np.argsort(vals)[::-1][:k]
+    B = vecs[:, order]
+    vals = vals[order]
+    np.savez(SPACE_PATH, B=B.astype(np.float32), eigenvalues=vals,
+             n_pos=n_pos, n_neg=n_neg)
+    print("quality space fitted: {} dims of {}".format(k, B.shape[0]))
+    print("eigenvalues:", " ".join("{:.3e}".format(v) for v in vals))
+    print("built from {} clean vs {} punished traces".format(n_pos, n_neg))
+    print("veil will now score replies by posterior in this space; delete")
+    print("rot/.quality_space.npz to go back to the hand formula.")
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -8204,6 +8204,170 @@ void server_routes::init_routes() {
         return res;
     };
 
+    // ⟡0008 - the chain tracer v3: run the reply through a stateless forward
+    // pass and measure its trajectory in the vocabulary space. distances are
+    // taken on logits, which is exactly the unembedding-induced metric - the
+    // head bias cancels in differences, so ||W(h_a - h_b)|| is honest
+    // semantic distance. optionally exports hidden-state deltas for the
+    // personal quality-space fit
+    this->post_marrow_trace = [this](const server_http_req & req) {
+        auto res = create_response();
+        const json body = json::parse(req.body);
+        llama_tokens ids;
+        for (const auto & t : body.at("ids")) {
+            ids.push_back((llama_token) t.get<int>());
+        }
+        const bool want_deltas = body.value("return_deltas", false);
+        if (ids.size() > 192) {
+            ids.erase(ids.begin(), ids.end() - 192);
+        }
+        json out{{"hops", 0}, {"path", 0.0}, {"net", 0.0}, {"displacement", 0.0},
+                 {"straightness", 0.0}, {"curvature", 0.0}, {"alignment", 0.0},
+                 {"straight_run", 0}, {"loop_ratio", 0.0}, {"distinct", 0}};
+        const int64_t n_embd = (int64_t) llama_model_n_embd(ctx_server.model_tgt);
+        if (ids.size() < 3 || n_embd <= 0 || ctx_server.marrow_ctx == nullptr) {
+            res->ok(out);
+            return res;
+        }
+        std::lock_guard<std::mutex> marrow_lock(ctx_server.marrow_step_mu);
+        const int n = (int) ids.size();
+        std::vector<llama_token> token(ids.begin(), ids.end());
+        std::vector<int8_t> want(n, 1);
+        llama_batch batch;
+        batch.n_tokens = n;
+        batch.token    = token.data();
+        batch.embd     = nullptr;
+        batch.pos      = nullptr;
+        batch.n_seq_id = nullptr;
+        batch.seq_id   = nullptr;
+        batch.logits   = want.data();
+        llama_memory_clear(llama_get_memory(ctx_server.marrow_ctx), false);
+        if (llama_decode(ctx_server.marrow_ctx, batch) != 0) {
+            res->error(format_error_response("x trace decode", ERROR_TYPE_SERVER));
+            return res;
+        }
+        const int64_t nv = ctx_server.vocab->n_tokens();
+        std::vector<double> l_first(nv), l_last(nv), l_prev(nv), v_prev(nv);
+        std::vector<float> deltas;
+        std::vector<float> h_prev, h_cur(n_embd);
+        bool have_first = false, have_v = false, have_h = false;
+        double path = 0.0;
+        double curv_sum = 0.0;
+        int curv_count = 0;
+        double align_sum = 0.0;
+        int align_count = 0;
+        int run = 0;
+        int straight_run = 0;
+        for (int t = 0; t < n; ++t) {
+            const float * lg = llama_get_logits_ith(ctx_server.marrow_ctx, t);
+            if (lg == nullptr) {
+                continue;
+            }
+            if (!have_first) {
+                for (int64_t j = 0; j < nv; ++j) {
+                    l_first[j] = lg[j];
+                    l_prev[j] = lg[j];
+                }
+                have_first = true;
+            } else {
+                double step = 0.0;
+                for (int64_t j = 0; j < nv; ++j) {
+                    const double dv = double(lg[j]) - l_prev[j];
+                    step += dv * dv;
+                }
+                path += std::sqrt(step);
+                if (have_v) {
+                    double vsq = 0.0, asq = 0.0, vda = 0.0;
+                    double na = 0.0, nb = 0.0, dot = 0.0;
+                    for (int64_t j = 0; j < nv; ++j) {
+                        const double v = double(lg[j]) - l_prev[j];
+                        const double a = v - v_prev[j];
+                        const double u = v_prev[j];
+                        vsq += v * v;
+                        asq += a * a;
+                        vda += v * a;
+                        na += u * u;
+                        nb += v * v;
+                        dot += u * v;
+                    }
+                    const double den = vsq * asq - vda * vda;
+                    if (vsq > 0.0 && den > 0.0) {
+                        curv_sum += std::sqrt(den) / (vsq * std::sqrt(vsq));
+                        ++curv_count;
+                    }
+                    if (na > 0.0 && nb > 0.0) {
+                        const double al = dot / std::sqrt(na * nb);
+                        align_sum += al;
+                        ++align_count;
+                        run = al >= 0.2 ? run + 1 : 0;
+                        straight_run = run > straight_run ? run : straight_run;
+                    } else {
+                        run = 0;
+                    }
+                }
+                for (int64_t j = 0; j < nv; ++j) {
+                    v_prev[j] = double(lg[j]) - l_prev[j];
+                    l_prev[j] = lg[j];
+                }
+                have_v = true;
+            }
+            for (int64_t j = 0; j < nv; ++j) {
+                l_last[j] = lg[j];
+            }
+            if (want_deltas) {
+                const float * h = llama_get_embeddings_ith(ctx_server.marrow_ctx, t);
+                if (h != nullptr) {
+                    std::copy(h, h + n_embd, h_cur.begin());
+                    if (have_h) {
+                        for (int64_t j = 0; j < n_embd; ++j) {
+                            deltas.push_back(h_cur[j] - h_prev[j]);
+                        }
+                    }
+                    h_prev = h_cur;
+                    have_h = true;
+                }
+            }
+        }
+        std::map<llama_token, int> seen;
+        int repeats = 0;
+        for (const auto id : ids) {
+            if (++seen[id] > 1) {
+                ++repeats;
+            }
+        }
+        double net = 0.0;
+        if (have_first) {
+            for (int64_t j = 0; j < nv; ++j) {
+                const double dv = l_last[j] - l_first[j];
+                net += dv * dv;
+            }
+            net = std::sqrt(net);
+        }
+        const int hops = n - 1;
+        out["hops"] = hops;
+        out["path"] = path;
+        out["net"] = net;
+        out["displacement"] = hops ? net / hops : 0.0;
+        out["straightness"] = path > 0.0 ? net / path : 0.0;
+        out["curvature"] = curv_count ? curv_sum / curv_count : 0.0;
+        out["alignment"] = align_count ? align_sum / align_count : 0.0;
+        out["straight_run"] = straight_run;
+        out["loop_ratio"] = (double) repeats / (double) n;
+        out["distinct"] = (int) seen.size();
+        if (want_deltas && !deltas.empty()) {
+            std::vector<ggml_fp16_t> half(deltas.size());
+            for (size_t i = 0; i < deltas.size(); ++i) {
+                half[i] = ggml_fp32_to_fp16(deltas[i]);
+            }
+            out["d"] = n_embd;
+            out["n_deltas"] = (int) (deltas.size() / (size_t) n_embd);
+            out["deltas_b64"] = base64::encode((const char *) half.data(),
+                                               half.size() * sizeof(ggml_fp16_t));
+        }
+        res->ok(out);
+        return res;
+    };
+
     // ⟡0008
     this->post_marrow_save = [this](const server_http_req & req) {
         auto res = create_response();

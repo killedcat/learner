@@ -151,17 +151,179 @@ def tail_lines(path, n):
         return []
 
 
+_TRANS = None
+
+
+def active_marrow():
+    """(sidecar path, gguf path) for the model the vessel last woke with"""
+    model = None
+    m = re.search(r"vessel waking: (\S+\.gguf)", read_text(LOG_PATH, 200000))
+    if m:
+        model = m.group(1)
+    if not model:
+        return None, None
+    gguf_path = os.path.join(REPO_DIR, "crack", "models", os.path.basename(model))
+    return gguf_path + ".marrow", gguf_path
+
+
+def translations():
+    """glyph code -> 'word ∙ word ...' rebuilt from every marrow ledger's mint sources"""
+    global _TRANS
+    active_sidecar, gguf_path = active_marrow()
+    if not gguf_path:
+        return {}
+    models_dir = os.path.join(REPO_DIR, "crack", "models")
+    try:
+        files = [os.path.join(models_dir, n) for n in sorted(os.listdir(models_dir))
+                 if n.endswith(".marrow")]
+    except OSError:
+        return {}
+    files.sort(key=lambda p: (0 if p == active_sidecar else 1, p))
+    stamps = []
+    for p in files:
+        try:
+            stamps.append(os.path.getmtime(p))
+        except OSError:
+            pass
+    if not stamps:
+        return {}
+    key = (gguf_path, tuple(stamps))
+    if _TRANS and _TRANS.get("key") == key:
+        return _TRANS["map"]
+    mapping = {}
+    try:
+        import struct
+        sys.path.insert(0, os.path.join(REPO_DIR, "marrow", "llama.cpp", "gguf-py"))
+        import gguf
+        reader = gguf.GGUFReader(gguf_path)
+        toks = [t if isinstance(t, str) else t.decode("utf-8", "replace")
+                for t in reader.fields["tokenizer.ggml.tokens"].contents()]
+
+        for path in files:
+            try:
+                data = open(path, "rb").read()
+            except OSError:
+                continue
+            pos = [0]
+
+            def u32():
+                pos[0] += 4
+                return struct.unpack_from("<I", data, pos[0] - 4)[0]
+
+            def i64():
+                pos[0] += 8
+                return struct.unpack_from("<q", data, pos[0] - 8)[0]
+
+            try:
+                if data[pos[0]:pos[0] + 4] != b"MRW1":
+                    continue
+                pos[0] += 4
+                n_base = u32()
+                embd = i64()
+                count = u32()
+                birth_rows = u32()
+                n_ret = u32()
+                n_wok = u32()
+                n_src = u32()
+                pieces = []
+                for _ in range(count):
+                    ln = u32()
+                    pieces.append(data[pos[0]:pos[0] + ln].decode("utf-8", "replace"))
+                    pos[0] += ln
+                pos[0] += (count + birth_rows) * embd * 4
+                pos[0] += n_ret * 4
+                pos[0] += n_wok * 8
+                srcs = {}
+                for _ in range(n_src):
+                    tid = u32()
+                    ns = u32()
+                    srcs[tid] = [u32() for _ in range(ns)]
+
+                def word_of(tid):
+                    if 0 <= tid < n_base:
+                        return toks[tid].replace("Ġ", " ").replace("Ċ", " ").strip()
+                    k = tid - n_base
+                    if 0 <= k < count:
+                        return pieces[k]
+                    return ""
+
+                for k, piece in enumerate(pieces):
+                    words = []
+                    for tid in srcs.get(n_base + k) or []:
+                        w = word_of(tid)
+                        if w:
+                            words.append(w)
+                    if words:
+                        key2 = piece.strip()
+                        if key2 not in mapping:
+                            mapping[key2] = " ∙ ".join(words[:8])
+            except (struct.error, IndexError, ValueError, OSError) as err:
+                sys.stderr.write("diary marrow scan " + os.path.basename(path) + ": "
+                                 + repr(err)[:160] + "\n")
+                sys.stderr.flush()
+        alpha = None
+        try:
+            src = open(os.path.join(REPO_DIR, "veil"), encoding="utf-8", errors="replace").read()
+            m = re.search(r'GLYPH_ALPHABET = "(.*?)"', src)
+            if m:
+                alpha = m.group(1)
+        except OSError:
+            pass
+        _TRANS = {"key": key, "map": mapping, "alpha": alpha,
+                  "n_base": n_base, "toks": toks}
+    except Exception as err:
+        sys.stderr.write("diary translate: " + repr(err)[:200] + "\n")
+        sys.stderr.flush()
+        _TRANS = {"key": key, "map": mapping}
+    return _TRANS["map"]
+
+
+def symbol_gloss(code):
+    """human meaning of a glyph fixation: minted ingredients, or the ordinary
+    token its tongue spelling resolves to"""
+    translations()
+    tr = (_TRANS or {}).get("map", {}).get(code)
+    if tr:
+        return "minted from: " + tr
+    alpha = (_TRANS or {}).get("alpha")
+    if not alpha or len(code) != 6 or code[0] != "∙":
+        return None
+    body = code[1:]
+    value = 0
+    for ch in body:
+        idx = alpha.find(ch)
+        if idx < 0:
+            return None
+        value = value * 11 + idx
+    n_base = (_TRANS or {}).get("n_base") or 0
+    toks = (_TRANS or {}).get("toks") or []
+    if not (0 <= value < len(toks)):
+        return None
+    if value < n_base:
+        tok = toks[value].replace("Ġ", " ").replace("Ċ", " ").strip()
+        return "tongue for: " + (repr(tok) if tok else "token #" + str(value))
+    return "minted token #" + str(value) + " (no ledger entry)"
+
+
 def collect():
     pet = read_json(os.path.join(ROT_DIR, ".pet"))
     state = CTRL.state() or {}
     veil = read_json(os.path.join(ROT_DIR, ".veil"))
     memory = read_json(os.path.join(ROT_DIR, ".memory"))
     fasc = read_json(os.path.join(ROT_DIR, ".fascinations"))
+    fas_symbols = fasc.get("symbols")
+    if not isinstance(fas_symbols, dict):
+        fas_symbols = {}
+    trans = translations() if fas_symbols else {}
+    glosses = {c: symbol_gloss(c) for c in fas_symbols} if fas_symbols else {}
     webseen = read_json(os.path.join(ROT_DIR, ".webseen"))
 
     opened = read_json(os.path.join(ROT_DIR, ".opened"))
     if not isinstance(opened, list):
         opened = []
+
+    trace = read_json(os.path.join(ROT_DIR, ".trace"))
+    fas_meta = fasc.get("meta") or {}
 
     grams = veil.get("grams") or {}
     top_grams = sorted(grams.items(), key=lambda kv: -kv[1])[:12]
@@ -223,7 +385,11 @@ def collect():
         "memory_facts": (memory.get("facts") or [])[-14:],
         "memory_window": len(memory.get("window") or []),
         "fascinations": fasc_words,
-        "fasc_symbols": len(fasc.get("symbols") or {}),
+        "fasc_symbols": fas_symbols,
+        "translations": trans,
+        "glosses": glosses,
+        "fas_meta": fas_meta,
+        "trace": trace,
         "webseen": (webseen.get("urls") or [])[-10:],
         "opened": opened[-12:],
         "errors": tail_lines(os.path.join(ROT_DIR, ".errors"), 6),
@@ -298,9 +464,28 @@ def render(data):
 
     fas_html = ""
     fmax = max((v for _, v in data.get("fascinations") or []), default=1) or 1
+    fas_meta = data.get("fas_meta") or {}
     for w, v in data.get("fascinations") or []:
-        fas_html += '<div class="row"><span class="k">{}</span>{}<span class="v">{:.2f}</span></div>'.format(
-            esc(w), bar(v, fmax, "#c8a97e"), v)
+        m = fas_meta.get(w) or {}
+        tags = []
+        if m.get("c") is not None:
+            tags.append("chain {}".format(m["c"]))
+        if m.get("nb") is not None:
+            tags.append("breadth {}".format(len(m["nb"])))
+        if m.get("s"):
+            tags.append("beats {}".format(m["s"]))
+        tag_html = ('<div class="dim" style="margin:-2px 0 5px 0">{}</div>'
+                    .format(esc(" ∙ ".join(tags)))) if tags else ""
+        fas_html += ('<div class="row"><span class="k">{}</span>{}<span class="v">{:.2f}</span></div>{}'
+                     .format(esc(w), bar(v, fmax, "#c8a97e"), v, tag_html))
+    fasym_html = ""
+    smax = max((v for v in (data.get("fasc_symbols") or {}).values()), default=1) or 1
+    for code, v in sorted((data.get("fasc_symbols") or {}).items(), key=lambda kv: -kv[1]):
+        g = (data.get("glosses") or {}).get(code)
+        label = esc(g) if g else '<span class="dim">ungrounded ∙ never minted</span>'
+        fasym_html += ('<div class="row"><span class="k code">{}</span>{}<span class="v">{:.1f}</span></div>'
+                       '<div class="dim" style="margin:-2px 0 5px 0">{}</div>').format(
+            esc(code), bar(v, smax, "#7ea9c8"), v, label)
 
     sym_html = ""
     for s in veil.get("symbols") or []:
@@ -336,6 +521,24 @@ def render(data):
     for fname, size in data.get("marrow") or []:
         marrow_html += '<div class="row"><span class="k">{}</span><span class="v">{:.2f} MB</span></div>'.format(
             esc(fname), size / 1048576)
+    trace = data.get("trace") or {}
+    trace_html = ""
+    if trace:
+        age = time.time() - float(trace.get("t") or 0)
+        trace_html = (
+            '<div class="row"><span class="k">last chain</span><span class="v">{age:.0f}s ago</span></div>'
+            '<div class="row"><span class="k">hops ∙ net</span><span class="v">{hops} ∙ {net:.2f}</span></div>'
+            '<div class="row"><span class="k">path ∙ straightness</span><span class="v">{path:.2f} ∙ {st:.3f}</span></div>'
+            '<div class="row"><span class="k">curvature ∙ loop ratio</span><span class="v">{cv:.4g} ∙ {lo:.2f}</span></div>'
+            '<div class="row"><span class="k">distinct ∙ scorer</span><span class="v">{di} ∙ {sc}</span></div>'
+            '<div class="row"><span class="k">chain reward</span><span class="v">{rw:.3f}</span></div>'
+        ).format(age=age, hops=esc(trace.get("hops", "?")), net=float(trace.get("net") or 0.0),
+                 path=float(trace.get("path") or 0.0), st=float(trace.get("straightness") or 0.0),
+                 cv=float(trace.get("curvature") or 0.0), lo=float(trace.get("loop_ratio") or 0.0),
+                 di=esc(trace.get("distinct", "?")), sc=esc(trace.get("scorer", "hand")),
+                 rw=float(trace.get("reward") or 0.0))
+    else:
+        trace_html = '<div class="dim">∅ no chain traced yet</div>'
 
     seeds = " ∙ ".join(str(x) for x in (st.get("seeds") or []))
 
@@ -385,11 +588,12 @@ pre{{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;color:#a8a8cc;font-siz
 <h2 style="margin-top:10px">active symbols</h2>{sym_html}
 </div>
 <div class="card"><h2>top grams</h2>{grams_html}</div>
-<div class="card"><h2>fascinations</h2>{fas_html}<div class="dim" style="margin-top:6px">{nfsym} symbol fixations</div></div>
+<div class="card"><h2>fascinations</h2>{fas_html}<h2 style="margin-top:12px">symbol fixations</h2>{fasym_html}</div>
 <div class="card"><h2>memory ∙ kept facts</h2><div class="dim">window: {window} lines</div>{facts_html}</div>
 <div class="card"><h2>sleep diary</h2>{sleep_html}</div>
 <div class="card"><h2>what he's reading</h2>{web_html}</div>
 <div class="card"><h2>opened pages ∙ headless</h2>{opened_html}</div>
+<div class="card"><h2>mind depth ∙ chain tracer</h2>{trace_html}</div>
 <div class="card"><h2>marrow sidecars</h2>{marrow_html}
 <div class="row" style="margin-top:8px"><span class="k">dream engine</span><span class="v">{dream_on}</span></div>
 <div class="row"><span class="k">dream cycles</span><span class="v">{dcycles}</span></div>
@@ -417,10 +621,11 @@ pre{{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;color:#a8a8cc;font-siz
         ng=veil.get("grams"), gctx=veil.get("gram_ctx"),
         stars=data.get("stars") if data.get("stars") is not None else "?",
         sym_html=sym_html, grams_html=grams_html, fas_html=fas_html,
-        nfsym=data.get("fasc_symbols", 0), window=data.get("memory_window", 0),
+        fasym_html=fasym_html, window=data.get("memory_window", 0),
         facts_html=facts_html, sleep_html=sleep_html or '<div class="dim">∅</div>',
         web_html=web_html or '<div class="dim">∅</div>',
         opened_html=opened_html,
+        trace_html=trace_html,
         marrow_html=marrow_html or '<div class="dim">∅</div>',
         dream_on=dream_on, dcycles=dcycles, dbaked=dbaked,
         log=log_html, err=err_html)
@@ -471,6 +676,16 @@ def main():
         print("loops     ", "escaped" if not data["loops_present"] else "present: " + ", ".join(data["loops_present"]))
         print("facts     ", len(data["memory_facts"]), "· stars", data.get("stars"))
         print("top grams ", ", ".join("{}×{}".format(v, g) for g, v in (data.get("grams") or [])[:6]))
+        tr = data.get("trace") or {}
+        if tr:
+            print("chain      hops {} ∙ net {:.2f} ∙ straightness {:.3f} ∙ curvature {:.4g} ∙ loop {:.2f} ∙ reward {:.3f} ({})".format(
+                tr.get("hops", "?"), float(tr.get("net") or 0.0),
+                float(tr.get("straightness") or 0.0), float(tr.get("curvature") or 0.0),
+                float(tr.get("loop_ratio") or 0.0), float(tr.get("reward") or 0.0),
+                tr.get("scorer", "hand")))
+        for code, v in sorted((data.get("fasc_symbols") or {}).items(), key=lambda kv: -kv[1])[:6]:
+            g = (data.get("glosses") or {}).get(code)
+            print("  sym     {:.1f}  {}  ->  {}".format(v, code, g or "ungrounded (never minted)"))
         return
     url = "http://127.0.0.1:{}".format(DIARY_PORT)
     print("📓 glimbo diary at {}  (ctrl-c to close)".format(url))
@@ -479,6 +694,9 @@ def main():
             os.startfile(url)  # windows: open the default browser
         except Exception:
             pass
+    print("warming the glyph translator (first hit costs ~30s) ...")
+    n = len(translations())
+    print("translator ready: {} minted glyphs on file".format(n))
     ThreadingHTTPServer(("127.0.0.1", DIARY_PORT), Diary).serve_forever()
 
 

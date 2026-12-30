@@ -743,7 +743,202 @@ def find_loop_cut(s):
         if all(tail[i] == tail[i % period] for i in range(len(tail))):
             return n - 3 * period
     return None
-REWARD_STATE = {"reward": 1.0}                                                                   
+REWARD_STATE = {"reward": 1.0}
+TRACE_PATH = os.path.join(REPO_DIR, "rot", ".trace")
+MARROW_URL = os.environ.get("MEMBRANE_STEP", "") or os.environ.get("MEMBRANE_MINT", "")
+QUALITY_ACC_PATH = os.path.join(REPO_DIR, "rot", ".quality_acc.npz")
+QUALITY_SPACE_PATH = os.path.join(REPO_DIR, "rot", ".quality_space.npz")
+QUALITY_GAUSS_PATH = os.path.join(REPO_DIR, "rot", ".quality_gauss.json")
+
+try:
+    import numpy as np
+except Exception:
+    np = None
+
+_quality_acc = None
+_quality_space = None
+
+def chain_metrics(ids):
+    """run the reply through the vessel's stateless forward pass and measure
+    its trajectory in the vocabulary space; optionally returns hidden deltas"""
+    if not MARROW_URL:
+        return {}
+    try:
+        body = json.dumps({"ids": [int(x) for x in ids][:192],
+                           "return_deltas": True}).encode("utf-8")
+        request = urllib.request.Request(MARROW_URL.rstrip("/") + "/trace", data=body,
+                                         headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=120) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except Exception as err:
+        sys.stderr.write("trace ✗ " + repr(err)[:160] + "\n")
+        sys.stderr.flush()
+        return {}
+
+def chain_reward(metrics):
+    """deep long-chain heuristic in the vocabulary space: straightness is net
+    displacement over path length (curl makes it small), loops collapse, and
+    longer chains earn a bounded length credit"""
+    try:
+        straight = max(0.0, min(1.0, float(metrics.get("straightness") or 0.0)))
+        loop = min(1.0, max(0.0, float(metrics.get("loop_ratio") or 0.0)))
+        hops = max(0.0, float(metrics.get("hops") or 0.0))
+        length = 0.6 + 0.4 * min(1.0, hops / 64.0)
+        return max(0.0, straight * (1.0 - loop * loop) * length)
+    except Exception:
+        return 0.0
+
+def decode_deltas(metrics):
+    """hidden-state deltas from the tracer, as an (m, d) float32 matrix"""
+    if np is None:
+        return None
+    try:
+        raw = base64.b64decode(metrics.get("deltas_b64") or "")
+        n_deltas = int(metrics.get("n_deltas") or 0)
+        d = int(metrics.get("d") or 0)
+        if n_deltas <= 1 or d <= 0 or len(raw) != n_deltas * d * 2:
+            return None
+        return np.frombuffer(raw, dtype=np.float16).astype(np.float32).reshape(n_deltas, d)
+    except Exception:
+        return None
+
+def kinematics(z):
+    """TRACED kinematics on an (m, k) trajectory: net displacement per step and
+    mean curvature (velocity = first difference, acceleration = second)"""
+    z = np.asarray(z, dtype=np.float64)
+    if z.shape[0] < 3:
+        return None
+    v = np.diff(z, axis=0)
+    a = np.diff(v, axis=0)
+    net = float(np.linalg.norm(z[-1] - z[0]))
+    path = float(np.sum(np.linalg.norm(v, axis=1)))
+    m = z.shape[0] - 1
+    vsq = np.einsum("ij,ij->i", v, v)
+    asq = np.einsum("ij,ij->i", a, a)
+    vda = np.einsum("ij,ij->i", v[:a.shape[0]], a)
+    den = vsq[:a.shape[0]] * asq - vda * vda
+    ok = den > 0.0
+    kappa = np.sqrt(np.maximum(den, 0.0)) / np.maximum(vsq[:a.shape[0]], 1e-30) ** 1.5
+    curvature = float(np.mean(kappa[ok])) if bool(ok.any()) else 0.0
+    return {"M": net / max(1, m), "K": curvature, "straight": net / path if path > 0.0 else 0.0}
+
+def accumulate_quality(D, positive):
+    """grow glimbo's own quality space: kinematic covariance of hidden deltas,
+    kept per class (clean replies vs punished ones), like TRACED's C+/C-"""
+    global _quality_acc
+    if np is None or D is None or D.shape[0] < 2:
+        return
+    try:
+        if _quality_acc is None:
+            if os.path.exists(QUALITY_ACC_PATH):
+                z = np.load(QUALITY_ACC_PATH)
+                _quality_acc = {"C_pos": z["C_pos"], "C_neg": z["C_neg"],
+                                "n_pos": int(z["n_pos"]), "n_neg": int(z["n_neg"]),
+                                "d": int(z["d"])}
+            else:
+                d = int(D.shape[1])
+                _quality_acc = {"C_pos": np.zeros((d, d), np.float32),
+                                "C_neg": np.zeros((d, d), np.float32),
+                                "n_pos": 0, "n_neg": 0, "d": d}
+        C = (D.T @ D) / (D.shape[0] - 1)
+        k = "C_pos" if positive else "C_neg"
+        _quality_acc[k] = _quality_acc[k] + C.astype(np.float32)
+        _quality_acc["n_pos" if positive else "n_neg"] += 1
+        total = _quality_acc["n_pos"] + _quality_acc["n_neg"]
+        if total % 8 == 0:
+            np.savez(QUALITY_ACC_PATH, **_quality_acc)
+    except Exception as err:
+        sys.stderr.write("quality ✗ " + repr(err)[:160] + "\n")
+        sys.stderr.flush()
+
+def quality_posterior(D, positive):
+    """posterior P(good thinking | trajectory) in glimbo's fitted quality space,
+    or None while the space is still accumulating; always records the class stats"""
+    global _quality_space
+    if np is None or D is None:
+        return None
+    try:
+        if _quality_space is None:
+            if not os.path.exists(QUALITY_SPACE_PATH):
+                return None
+            z = np.load(QUALITY_SPACE_PATH)
+            _quality_space = {"B": z["B"]}
+        B = _quality_space["B"]
+        z = D @ B
+        kin = kinematics(z)
+        if kin is None:
+            return None
+        remember_gauss([kin["M"], kin["K"]], positive)
+        if not os.path.exists(QUALITY_GAUSS_PATH):
+            return None
+        g = json.load(open(QUALITY_GAUSS_PATH, encoding="utf-8"))
+        x = np.array([kin["M"], kin["K"]], dtype=np.float64)
+        if g.get("pos", {}).get("n", 0) < 20 or g.get("neg", {}).get("n", 0) < 20:
+            return None
+        llr = 0.0
+        for cls, sign in (("pos", 1.0), ("neg", -1.0)):
+            e = g[cls]
+            cnt = max(1, int(e["n"]))
+            mu = np.array(e["sum"], dtype=np.float64) / cnt
+            sq = np.array(e["sumsq"], dtype=np.float64).reshape(len(mu), len(mu)) / cnt
+            cov = sq - np.outer(mu, mu)
+            cov = cov + np.eye(cov.shape[0]) * 1e-3
+            diff = x - mu
+            llr += sign * (-0.5 * float(diff @ np.linalg.solve(cov, diff))
+                           - 0.5 * float(np.log(max(1e-12, np.linalg.det(cov)))))
+        return 1.0 / (1.0 + np.exp(-llr))
+    except Exception as err:
+        sys.stderr.write("posterior ✗ " + repr(err)[:160] + "\n")
+        sys.stderr.flush()
+        return None
+
+def remember_gauss(x, positive):
+    """running 8-dim class statistics for the posterior, once a space exists"""
+    try:
+        g = {}
+        if os.path.exists(QUALITY_GAUSS_PATH):
+            g = json.load(open(QUALITY_GAUSS_PATH, encoding="utf-8"))
+        cls = "pos" if positive else "neg"
+        e = g.get(cls, {"n": 0, "sum": [0.0] * len(x), "sumsq": [0.0] * (len(x) * len(x))})
+        e["n"] = e.get("n", 0) + 1
+        for i in range(len(x)):
+            e["sum"][i] += float(x[i])
+            for j in range(len(x)):
+                e["sumsq"][i * len(x) + j] += float(x[i]) * float(x[j])
+        g[cls] = e
+        with open(QUALITY_GAUSS_PATH, "w", encoding="utf-8") as f:
+            json.dump(g, f, ensure_ascii=False)
+    except Exception as err:
+        sys.stderr.write("gauss ✗ " + repr(err)[:160] + "\n")
+        sys.stderr.flush()
+
+def record_trace(ids, degenerate):
+    """trace the reply's chain, remember the numbers, and feed the quality
+    space; punished replies are traced too - they are the negative class"""
+    value = -0.5 if degenerate else REWARD_STATE["reward"]
+    metrics = chain_metrics(resolve_minted(ids))
+    scorer = "punish" if degenerate else "hand"
+    score = 0.0
+    if not degenerate:
+        score = chain_reward(metrics)
+        value = min(10.0, REWARD_STATE["reward"] + 2.0 * score)
+    D = decode_deltas(metrics)
+    if D is not None:
+        accumulate_quality(D, not degenerate)
+        post = quality_posterior(D, not degenerate)
+        if not degenerate and post is not None:
+            value = min(10.0, REWARD_STATE["reward"] + 2.0 * float(post))
+            scorer = "space"
+    try:
+        with open(TRACE_PATH, "w", encoding="utf-8") as f:
+            json.dump({"t": time.time(),
+                       **{k: metrics.get(k) for k in ("hops", "path", "net", "displacement",
+                                                      "straightness", "curvature",
+                                                      "loop_ratio", "distinct")},
+                       "reward": value, "scorer": scorer}, f, ensure_ascii=False)
+    except OSError:
+        pass
+    return value
 TONGUE_DOSE_DEFAULT = float(os.environ.get("MEMBRANE_TONGUE_DOSE", "0.25"))                                                
 DOSE_PATH = os.path.join(REPO_DIR, "rot", ".dose")
 INTOX_PATH = os.path.join(REPO_DIR, "rot", ".intox")
@@ -1314,10 +1509,11 @@ class VeilHandler(BaseHTTPRequestHandler):
                     record_log(activity_log)
                 ids = encode_text(reply)
                 update_dose(ids)
+                trace_reward = record_trace(ids, record_degenerate)
 
                 try:
                     body = json.dumps({"tokens": [int(x) for x in resolve_minted(ids)],
-                                       "reward": -0.5 if record_degenerate else min(10.0, REWARD_STATE["reward"] + 2.0 * novel_count), "eta": marrow_eta()}).encode("utf-8")
+                                       "reward": trace_reward, "eta": marrow_eta()}).encode("utf-8")
                     request = urllib.request.Request(STEP_URL.rstrip("/") + "/step", data=body,
                                                 headers={"Content-Type": "application/json"})
                     with urllib.request.urlopen(request, timeout=280) as r:
@@ -1326,7 +1522,7 @@ class VeilHandler(BaseHTTPRequestHandler):
                     audit = ("metabolism ⇒ updated " + str(response_data.get("updated"))
                              + " ∙ r_eff " + str(response_data.get("r_effective", "?"))[:8]
                              + " ∙ surprise " + str(response_data.get("avg_surprise", "?"))[:6]
-                             + " ∙ reward " + str(-0.5 if record_degenerate else min(10.0, REWARD_STATE["reward"] + 2.0 * novel_count)))
+                             + " ∙ reward " + str(trace_reward))
                     record_log([audit])
                 except Exception as e3:
                     record_log(["metabolism ✗ " + repr(e3)[:200]])
@@ -1527,10 +1723,11 @@ class VeilHandler(BaseHTTPRequestHandler):
                     record_log(activity_log)
                 ids = encode_text(reply)
                 update_dose(ids)
+                trace_reward = record_trace(ids, record_degenerate)
 
                 try:
                     body = json.dumps({"tokens": [int(x) for x in resolve_minted(ids)],
-                                       "reward": -0.5 if record_degenerate else min(10.0, REWARD_STATE["reward"] + 2.0 * novel_count), "eta": marrow_eta()}).encode("utf-8")
+                                       "reward": trace_reward, "eta": marrow_eta()}).encode("utf-8")
                     request = urllib.request.Request(STEP_URL.rstrip("/") + "/step", data=body,
                                                 headers={"Content-Type": "application/json"})
                     with urllib.request.urlopen(request, timeout=280) as r:
@@ -1539,7 +1736,7 @@ class VeilHandler(BaseHTTPRequestHandler):
                     audit = ("metabolism ⇒ updated " + str(response_data.get("updated"))
                              + " ∙ r_eff " + str(response_data.get("r_effective", "?"))[:8]
                              + " ∙ surprise " + str(response_data.get("avg_surprise", "?"))[:6]
-                             + " ∙ reward " + str(-0.5 if record_degenerate else min(10.0, REWARD_STATE["reward"] + 2.0 * novel_count)))
+                             + " ∙ reward " + str(trace_reward))
                     record_log([audit])
                 except Exception as e3:
                     record_log(["metabolism ✗ " + repr(e3)[:200]])

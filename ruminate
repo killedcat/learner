@@ -41,10 +41,11 @@ def load_state():
             state.setdefault("symbols", {})
             state.setdefault("visited", [])
             state.setdefault("beats", 0)
+            state.setdefault("meta", {})
             return state
     except (OSError, ValueError):
         pass
-    return {"words": {}, "symbols": {}, "visited": [], "beats": 0}
+    return {"words": {}, "symbols": {}, "visited": [], "beats": 0, "meta": {}}
 
 def save_state(state):
     try:
@@ -59,13 +60,86 @@ def http_post(url, body):
     with urllib.request.urlopen(req, timeout=560) as r:
         return json.loads(r.read().decode("utf-8"))
 
+FUNCTION_WORDS = set(("the a an and or but of to in on for with is are was were be been am at as it "
+                      "its this that these those not no yes from by if then than so such about into "
+                      "over under again more most some any each other have has had do does did will "
+                      "would can could should may might must there here when where what who how why").split())
+VEIL_PATH = os.path.join(REPO_DIR, "rot", ".veil")
+
+def grams_index():
+    try:
+        return json.load(open(VEIL_PATH, encoding="utf-8")).get("grams") or {}
+    except (OSError, ValueError):
+        return {}
+
+def trace_depth(text):
+    """how deep the chain went, in the vocabulary space: straightness (net over
+    path), loop freedom, length credit - the same heuristic that drives marrow
+    reward"""
+    try:
+        toks = http_post(VESSEL_URL + "/tokenize", {"content": text[:4000]}).get("tokens") or []
+        metrics = http_post(VESSEL_URL + "/trace", {"ids": [int(t) for t in toks][:192]})
+        straight = max(0.0, min(1.0, float(metrics.get("straightness") or 0.0)))
+        loop = min(1.0, max(0.0, float(metrics.get("loop_ratio") or 0.0)))
+        hops = max(0.0, float(metrics.get("hops") or 0.0))
+        length = 0.6 + 0.4 * min(1.0, hops / 64.0)
+        return max(0.0, straight * (1.0 - loop * loop) * length)
+    except Exception:
+        return None
+
 def track_response(response_text):
-    for word in WORD_RE.findall(response_text.lower()):
-        if len(word) >= 3:
-            state["words"][word] = state["words"].get(word, 0.0) + 1.0
+    depth = trace_depth(response_text)
+    depth_mult = 1.0 if depth is None else min(3.0, max(0.4, 0.5 + 2.5 * depth))
+    beats = state.get("beats", 0) + 1
+    state["beats"] = beats
+    meta = state.setdefault("meta", {})
+    seq = [w for w in WORD_RE.findall(response_text.lower()) if len(w) >= 3]
+    counts = {}
+    for word in seq:
+        counts[word] = counts.get(word, 0) + 1
+    for i, word in enumerate(seq):
+        m = meta.setdefault(word, {})
+        nb = m.setdefault("nb", [])
+        for j in (i - 2, i - 1, i + 1, i + 2):
+            other = seq[j] if 0 <= j < len(seq) and j != i else None
+            if other and other != word and other not in nb:
+                nb.append(other)
+                del nb[:-24]
+    grams = grams_index()
+    chain_cache = {}
+
+    def chain_of(word):
+        if word not in chain_cache:
+            total = 0
+            for gram, n in grams.items():
+                if word in gram.split(" ∙ "):
+                    total += min(n, 8)
+            chain_cache[word] = total
+        return chain_cache[word]
+
+    for word, n in counts.items():
+        m = meta.setdefault(word, {})
+        m["s"] = m.get("s", 0) + 1
+        m["l"] = beats
+        m["c"] = chain_of(word)
+        contrib = 2.0 if n <= 2 else 0.5
+        if word in FUNCTION_WORDS:
+            contrib *= 0.15
+        breadth = len(m.get("nb") or [])
+        spec = 1.0 / (1.0 + 0.08 * breadth)
+        depth_term = 1.0 + 0.1 * (m["c"] ** 0.5) + 0.02 * min(m["s"], 25)
+        state["words"][word] = state["words"].get(word, 0.0) + contrib * spec * depth_term * depth_mult
     for symbol in GLYPH_RE.findall(response_text):
         symbol = symbol.strip()
-        state["symbols"][symbol] = state["symbols"].get(symbol, 0.0) + 2.0
+        weight = 2.0
+        try:
+            resp = http_post(MEMBRANE_URL + "/decode", {"∿": [symbol]})
+            decoded = " ".join(resp.get("∇") or [])
+            if not re.search(r"[A-Za-z0-9]", decoded):
+                weight = 0.2
+        except Exception:
+            pass
+        state["symbols"][symbol] = state["symbols"].get(symbol, 0.0) + weight
     for visited_url in re.findall(r"!web\s+(\S+)", response_text):
         state["visited"].append(visited_url[:120])
         del state["visited"][:-24]
@@ -77,6 +151,9 @@ def track_response(response_text):
         state["symbols"][key] *= 0.98
         if state["symbols"][key] < 0.2:
             del state["symbols"][key]
+    for key in list(meta):
+        if key not in state["words"]:
+            del meta[key]
     top_words = sorted(state["words"].items(), key=lambda x: -x[1])[:MAX_TRACKED_WORDS]
     top_symbols = sorted(state["symbols"].items(), key=lambda x: -x[1])[:MAX_TRACKED_WORDS // 2]
     state["words"] = {word.strip(): v for word, v in top_words if word.strip()}
