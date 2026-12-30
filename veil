@@ -22,8 +22,9 @@ VEIL_STATE_PATH = os.path.join(REPO_DIR, "rot", ".veil")
 MEMORY_PATH = os.path.join(REPO_DIR, "rot", ".memory")
 MEMORY_LOCK = threading.RLock()
 WINDOW_SIZE = 12
-MEMORY_MAX_CHARS = 2400
+MEMORY_MAX_CHARS = 6000
 FACTS_LIMIT = 12
+CORE_LIMIT = 40
 MAX_TOKENS = int(os.environ.get("MEMBRANE_MAX_TOKENS", "4000"))
 CONTEXT_BUDGET = max(2000, (int(os.environ.get("MEMBRANE_CTX", "4096")) - MAX_TOKENS - 256) * 3)
 EYES_ENABLED = os.environ.get("MEMBRANE_EYES", "0") != "0"
@@ -226,10 +227,11 @@ def load_memory():
         if isinstance(memory_data, dict):
             memory_data.setdefault("facts", [])
             memory_data.setdefault("window", [])
+            memory_data.setdefault("core", [])
             return memory_data
     except (OSError, ValueError):
         pass
-    return {"facts": [], "window": []}
+    return {"facts": [], "window": [], "core": []}
 
 def save_memory(memory_data):
     try:
@@ -252,19 +254,20 @@ def remember_window(text):
 
 def remember_fact(fact):
     fact = str(fact).strip()
-    if not fact or is_degenerate(fact) or re.search(r"∙[⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇]{5}", fact) \
-            or re.search(r"(?i)\b(glyph|marrow|minted|mint|tongue|rot|slang|slag|sling)\b", fact):
+    if not fact or is_degenerate(fact) or re.search(r"∙[⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇]{5}", fact):
         return
     with MEMORY_LOCK:
         memory_data = load_memory()
-        if fact[:300] not in memory_data["facts"]:
-            memory_data["facts"].append(fact[:300])
-        memory_data["facts"] = memory_data["facts"][-FACTS_LIMIT:]
+        core = memory_data.setdefault("core", [])
+        if fact[:300] not in core:
+            core.append(fact[:300])
+        memory_data["core"] = core[-CORE_LIMIT:]
         save_memory(memory_data)
 
 def memory_block():
     memory_data = load_memory()
     lines = ["⌇ your name is " + CREATURE_NAME]
+    lines += ["⌇ " + str(x) for x in (memory_data.get("core") or [])]
     lines += ["⌇ " + str(x) for x in (memory_data.get("facts") or [])]
     lines += ["⌇ " + str(x) for x in (memory_data.get("window") or [])]
     return "memory:\n" + "\n".join(lines)[-MEMORY_MAX_CHARS:] + "\n\n"
@@ -729,7 +732,7 @@ SYSTEM_TOOLS_TEXT = ("you are " + CREATURE_NAME + ", a local assistant running o
        + ("" if COWARD else "!run <command> · ") + "!read <file> · " + ("" if COWARD else "!write <file> <text> · ") + "!remember <fact> · !face <mood> · "
        "!open <url> · "
        + ("!see · " if EYES_ENABLED else "") +
-       "!mint <word> <word> · !reward <n> · !train · !dose <warm|flat|noisy|brief|nonrepeat|focused|tongue|sober>. !more continues your own message. "
+       "!mint <word> <word> · !reward <n> · !train · !dose <warm|flat|noisy|brief|nonrepeat|focused|tongue|sober> [strength 0.25..2.0]. !more continues your own message. "
        + ("!see shows you the screen. " if EYES_ENABLED else "") +
        ("" if COWARD else
        "!run is a real shell in the cell directory - use it freely for anything you want to do: "
@@ -868,7 +871,7 @@ def accumulate_quality(D, positive):
         _quality_acc[k] = _quality_acc[k] + C.astype(np.float32)
         _quality_acc["n_pos" if positive else "n_neg"] += 1
         total = _quality_acc["n_pos"] + _quality_acc["n_neg"]
-        if total % 8 == 0:
+        if total % 8 == 0 or not positive:
             np.savez(QUALITY_ACC_PATH, **_quality_acc)
     except Exception as err:
         sys.stderr.write("quality ✗ " + repr(err)[:160] + "\n")
@@ -1213,7 +1216,8 @@ def run_tool(act, veil_state, ids, shots=None, novel_sink=None):
                 pass
             return dedupe_result("result: " + text, novel_sink, url)
         if verb == "dose":
-            name = arg.strip().lower().split()[0] if arg.strip() else ""
+            parts = arg.strip().lower().split()
+            name = parts[0] if parts else ""
             if name == "sober":
                 try:
                     os.remove(INTOX_PATH)
@@ -1223,21 +1227,38 @@ def run_tool(act, veil_state, ids, shots=None, novel_sink=None):
             if name not in SUBSTANCES:
                 return "result: ✗ ∙ substances: " + " ∙ ".join(sorted(SUBSTANCES))
             try:
+                strength = float(parts[1]) if len(parts) > 1 else 1.0
+            except ValueError:
+                return "result: ✗ ∙ strength should be a number (0.25 to 2.0)"
+            strength = max(0.25, min(2.0, strength))
+            try:
                 with open(INTOX_PATH, encoding="utf-8") as f:
                     cur = json.load(f)
-                if float(cur.get("until", 0)) > time.time():
+                if float(cur.get("until", 0)) > time.time() and cur.get("name") == name:
                     return "result: already " + str(cur.get("name", "?")) + " for " + str(int(float(cur["until"]) - time.time())) + "s"
             except (OSError, ValueError, TypeError):
                 pass
-            mix = dict(SUBSTANCES[name])
-            mix["name"] = name
+            DOSE_BASE = {"temp": 1.1, "minp": 0.05, "xtc": 0.35, "rep": 1.18,
+                         "dose": 0.45, "len": 500}
+            DOSE_BOUNDS = {"temp": (0.8, 2.0), "minp": (0.01, 0.9), "xtc": (0.0, 1.0),
+                           "rep": (1.0, 2.5), "dose": (0.08, 0.45), "len": (64, 1200)}
+            mix = {"name": name, "strength": strength}
+            for key, val in SUBSTANCES[name].items():
+                if isinstance(val, bool):
+                    mix[key] = val
+                elif key in DOSE_BASE:
+                    scaled = DOSE_BASE[key] + strength * (val - DOSE_BASE[key])
+                    lo, hi = DOSE_BOUNDS[key]
+                    mix[key] = round(max(lo, min(hi, scaled)), 4)
             mix["until"] = time.time() + DOSE_SECS
             try:
                 with open(INTOX_PATH, "w", encoding="utf-8") as f:
                     json.dump(mix, f, ensure_ascii=False)
             except OSError:
                 return "result: ✗ ∙ the cabinet is locked"
-            return "result: ✓ " + name + " ∙ " + str(int(DOSE_SECS)) + "s"
+            detail = " ∙ ".join("{}={}".format(k, v) for k, v in mix.items()
+                                if k not in ("name", "strength", "until"))
+            return "result: ✓ {} ×{:.2f} ∙ {} ∙ {}s".format(name, strength, detail, int(DOSE_SECS))
         if verb == "face":
             mood = (arg.strip().split()[0].lower() if arg.strip() else "").strip(".,!?")
             if mood not in MOODS:

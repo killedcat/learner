@@ -161,6 +161,19 @@ def active_marrow():
     if m:
         model = m.group(1)
     if not model:
+        env = os.environ.get("MEMBRANE_MODEL")
+        if env:
+            model = os.path.basename(env)
+        else:
+            models_dir = os.path.join(REPO_DIR, "crack", "models")
+            try:
+                ggufs = [n for n in os.listdir(models_dir) if n.endswith(".gguf")]
+                ggufs.sort(key=lambda n: os.path.getmtime(os.path.join(models_dir, n)), reverse=True)
+                model = next((n for n in ggufs
+                              if os.path.exists(os.path.join(models_dir, n + ".marrow"))), None)
+            except OSError:
+                pass
+    if not model:
         return None, None
     gguf_path = os.path.join(REPO_DIR, "crack", "models", os.path.basename(model))
     return gguf_path + ".marrow", gguf_path
@@ -324,6 +337,9 @@ def collect():
 
     trace = read_json(os.path.join(ROT_DIR, ".trace"))
     fas_meta = fasc.get("meta") or {}
+    mix = read_json(os.path.join(ROT_DIR, ".intox"))
+    if not isinstance(mix, dict) or float(mix.get("until") or 0) <= time.time():
+        mix = {}
     toollog = read_json(os.path.join(ROT_DIR, ".toollog"))
     if not isinstance(toollog, list):
         toollog = []
@@ -386,6 +402,7 @@ def collect():
         "grams": top_grams,
         "loops_present": loops_present,
         "memory_facts": (memory.get("facts") or [])[-14:],
+        "memory_core": (memory.get("core") or [])[-14:],
         "memory_window": len(memory.get("window") or []),
         "fascinations": fasc_words,
         "fasc_symbols": fas_symbols,
@@ -393,6 +410,7 @@ def collect():
         "glosses": glosses,
         "fas_meta": fas_meta,
         "trace": trace,
+        "mix": mix,
         "toollog": toollog[-12:],
         "webseen": (webseen.get("urls") or [])[-10:],
         "opened": opened[-12:],
@@ -417,242 +435,139 @@ def esc(x):
             .replace(">", "&gt;"))
 
 
-def bar(v, vmax, color="#7ec8a9"):
-    pct = 0
-    if vmax and v is not None:
-        pct = max(0, min(100, 100 * float(v) / vmax))
-    return ('<div class="bar"><div class="fill" style="width:{:.0f}%;background:{}"></div></div>'
-            .format(pct, color))
-
-
-def render(data):
+def render_text(data):
     st = data.get("state") or {}
     pet = data.get("pet") or {}
     veil = data.get("veil") or {}
-    dream = data.get("dream") or {}
-    engine = (dream.get("engine") or {})
-    face = data.get("face") or st.get("face") or "?"
-    name = st.get("name", "glimbo")
-
-    def badge(ok, label):
-        color = "#7ec8a9" if ok else "#c86a6a"
-        return '<span class="badge" style="border-color:{};color:{}">{} {}</span>'.format(
-            color, color, "●" if ok else "○", label)
-
-    status = []
-    if st:
-        if st.get("sleeping"):
-            status.append(badge(True, "sleeping"))
-        elif st.get("busy"):
-            status.append(badge(True, "busy"))
-        else:
-            status.append(badge(True, "idle"))
-        if st.get("ko"):
-            status.append(badge(False, "ko"))
-    svc_html = " ".join(badge(v, k) for k, v in (data.get("services") or {}).items())
-
-    energy = st.get("energy", pet.get("energy"))
-    sleepy = st.get("sleepy", pet.get("sleepy"))
-    heat = st.get("heat", 0)
-    bond = st.get("bond", pet.get("bond"))
-    beats = st.get("beats", pet.get("beats"))
-
-    loop_ok = not data.get("loops_present")
-    loop_badge = badge(loop_ok, "loop escaped" if loop_ok else "loop present")
-
-    grams_html = ""
-    gmax = max((v for _, v in data.get("grams") or []), default=1) or 1
-    for g, v in data.get("grams") or []:
-        grams_html += '<div class="row"><span class="k">{}</span>{}<span class="v">{}</span></div>'.format(
-            esc(g), bar(v, gmax, "#8a7ec8"), v)
-
-    fas_html = ""
-    fmax = max((v for _, v in data.get("fascinations") or []), default=1) or 1
-    fas_meta = data.get("fas_meta") or {}
-    for w, v in data.get("fascinations") or []:
-        m = fas_meta.get(w) or {}
-        tags = []
-        if m.get("c") is not None:
-            tags.append("chain {}".format(m["c"]))
-        if m.get("nb") is not None:
-            tags.append("breadth {}".format(len(m["nb"])))
-        if m.get("s"):
-            tags.append("beats {}".format(m["s"]))
-        tag_html = ('<div class="dim" style="margin:-2px 0 5px 0">{}</div>'
-                    .format(esc(" ∙ ".join(tags)))) if tags else ""
-        fas_html += ('<div class="row"><span class="k">{}</span>{}<span class="v">{:.2f}</span></div>{}'
-                     .format(esc(w), bar(v, fmax, "#c8a97e"), v, tag_html))
-    fasym_html = ""
-    smax = max((v for v in (data.get("fasc_symbols") or {}).values()), default=1) or 1
-    for code, v in sorted((data.get("fasc_symbols") or {}).items(), key=lambda kv: -kv[1]):
-        g = (data.get("glosses") or {}).get(code)
-        label = esc(g) if g else '<span class="dim">ungrounded ∙ never minted</span>'
-        fasym_html += ('<div class="row"><span class="k code">{}</span>{}<span class="v">{:.1f}</span></div>'
-                       '<div class="dim" style="margin:-2px 0 5px 0">{}</div>').format(
-            esc(code), bar(v, smax, "#7ea9c8"), v, label)
-
-    sym_html = ""
-    for s in veil.get("symbols") or []:
-        sym_html += '<div class="sym"><span class="code">{}</span> = {}</div>'.format(
-            esc(s["code"]), esc(" ∙ ".join(s["words"])))
-    if not sym_html:
-        sym_html = '<div class="dim">∅ no active symbols</div>'
-
-    facts_html = ""
-    for i, f in enumerate(reversed(data.get("memory_facts") or []), 1):
-        facts_html += '<div class="fact">{}</div>'.format(esc(f))
-    if not facts_html:
-        facts_html = '<div class="dim">∅ no facts</div>'
-
-    log_html = "\n".join(esc(x) for x in (data.get("log") or []))
-    err_html = "\n".join(esc(x) for x in (data.get("errors") or []))
-    sleep_html = ""
-    for t, kind, body in reversed(data.get("sleep_events") or []):
-        sleep_html += '<div class="ev"><span class="t">{}</span> <span class="k{}">{}</span> {}</div>'.format(
-            t, kind, esc(kind), esc(body))
-    web_html = ""
-    for u in reversed(data.get("webseen") or []):
-        web_html += '<div class="fact">{}</div>'.format(esc(u))
-    opened_html = ""
-    for entry in reversed(data.get("opened") or []):
-        if isinstance(entry, (list, tuple)) and len(entry) >= 2:
-            when = time.strftime("%H:%M:%S", time.localtime(entry[0]))
-            opened_html += '<div class="ev"><span class="t">{}</span> <span class="kopen">open</span> {}</div>'.format(
-                when, esc(entry[1]))
-    if not opened_html:
-        opened_html = '<div class="dim">∅ nothing opened headlessly yet</div>'
-    marrow_html = ""
-    for fname, size in data.get("marrow") or []:
-        marrow_html += '<div class="row"><span class="k">{}</span><span class="v">{:.2f} MB</span></div>'.format(
-            esc(fname), size / 1048576)
+    mix = data.get("mix") or {}
     trace = data.get("trace") or {}
-    trace_html = ""
-    if trace:
-        age = time.time() - float(trace.get("t") or 0)
-        trace_html = (
-            '<div class="row"><span class="k">last chain</span><span class="v">{age:.0f}s ago</span></div>'
-            '<div class="row"><span class="k">hops ∙ net</span><span class="v">{hops} ∙ {net:.2f}</span></div>'
-            '<div class="row"><span class="k">path ∙ straightness</span><span class="v">{path:.2f} ∙ {st:.3f}</span></div>'
-            '<div class="row"><span class="k">curvature ∙ loop ratio</span><span class="v">{cv:.4g} ∙ {lo:.2f}</span></div>'
-            '<div class="row"><span class="k">distinct ∙ scorer</span><span class="v">{di} ∙ {sc}</span></div>'
-            '<div class="row"><span class="k">chain reward</span><span class="v">{rw:.3f}</span></div>'
-        ).format(age=age, hops=esc(trace.get("hops", "?")), net=float(trace.get("net") or 0.0),
-                 path=float(trace.get("path") or 0.0), st=float(trace.get("straightness") or 0.0),
-                 cv=float(trace.get("curvature") or 0.0), lo=float(trace.get("loop_ratio") or 0.0),
-                 di=esc(trace.get("distinct", "?")), sc=esc(trace.get("scorer", "hand")),
-                 rw=float(trace.get("reward") or 0.0))
+    intox = st.get("intox") or 0.0
+    out = []
+    out.append("glimbo " + time.strftime("%H:%M:%S"))
+    for k, v in (("energy", st.get("energy", pet.get("energy"))),
+                 ("sleepy", st.get("sleepy", pet.get("sleepy"))),
+                 ("heat", st.get("heat")),
+                 ("bond", st.get("bond", pet.get("bond"))),
+                 ("beats", st.get("beats", pet.get("beats"))),
+                 ("dose", data.get("dose")),
+                 ("busy", "1" if st.get("busy") else "0"),
+                 ("sleeping", "1" if st.get("sleeping") else "0"),
+                 ("face", data.get("face") or st.get("face")),
+                 ("seeds", " ".join(str(x) for x in (st.get("seeds") or [])))):
+        out.append("{} {}".format(k, "" if v is None else v))
+    if mix and intox > 0:
+        line = "intox " + str(mix.get("name", "?"))
+        if mix.get("strength"):
+            line += " x" + str(mix["strength"])
+        out.append(line + " " + ("{:.0f}s".format(intox)))
+        for k, v in mix.items():
+            if k not in ("name", "strength", "until"):
+                out.append("  {} {}".format(k, v))
     else:
-        trace_html = '<div class="dim">∅ no chain traced yet</div>'
-
-    tools_html = ""
+        out.append("intox sober")
+    out.append("model " + str(data.get("model") or "?"))
+    out.append("")
+    for k, v in (data.get("services") or {}).items():
+        out.append("{} {}".format(k, "1" if v else "0"))
+    out.append("")
+    engine = (data.get("dream") or {}).get("engine") or {}
+    for k, v in (("mint", veil.get("mint")),
+                 ("count", veil.get("count")),
+                 ("grams", veil.get("grams")),
+                 ("gram_ctx", veil.get("gram_ctx")),
+                 ("symbols", len(veil.get("symbols") or [])),
+                 ("stars", data.get("stars") if data.get("stars") is not None else "?"),
+                 ("dream", "1" if engine.get("enabled") else "0")):
+        out.append("{} {}".format(k, "" if v is None else v))
+    out.append("")
+    for s in veil.get("symbols") or []:
+        out.append("{} {}".format(s["code"], " ".join(s["words"])))
+    out.append("")
+    out.append("core")
+    for f in data.get("memory_core") or []:
+        out.append(" " + str(f))
+    out.append("facts")
+    for f in data.get("memory_facts") or []:
+        out.append(" " + str(f))
+    out.append("")
+    out.append("grams")
+    for g, v in data.get("grams") or []:
+        out.append("{} {}".format(v, g))
+    out.append("")
+    out.append("words")
+    for w, v in data.get("fascinations") or []:
+        out.append("{} {}".format(v, w))
+    out.append("symbols")
+    gloss = data.get("glosses") or {}
+    for code, v in sorted((data.get("fasc_symbols") or {}).items(), key=lambda kv: -kv[1]):
+        g = gloss.get(code)
+        bare = g.split(": ", 1)[-1] if g else ""
+        out.append("{} {} {}".format(v, code, bare).rstrip())
+    out.append("")
+    out.append("chain")
+    for k in ("hops", "path", "net", "displacement", "straightness",
+              "curvature", "loop_ratio", "distinct", "reward", "scorer"):
+        if trace.get(k) is not None:
+            out.append("{} {}".format(k, trace[k]))
+    out.append("")
+    out.append("tools")
     for entry in reversed(data.get("toollog") or []):
         when = time.strftime("%H:%M:%S", time.localtime(entry.get("t") or 0))
-        lines = entry.get("log") or []
-        body = "<br>".join(esc(x) for x in lines[:3])
-        tools_html += ('<div class="ev"><span class="t">{}</span> {}</div>'
-                       .format(when, body))
-    if not tools_html:
-        tools_html = '<div class="dim">∅ no tool calls since the last restart</div>'
+        for line in entry.get("log") or []:
+            out.append("{} {}".format(when, line))
+    out.append("")
+    out.append("opened")
+    for entry in reversed(data.get("opened") or []):
+        if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+            out.append("{} {}".format(time.strftime("%H:%M:%S", time.localtime(entry[0])), entry[1]))
+    out.append("")
+    out.append("web")
+    for u in reversed(data.get("webseen") or []):
+        out.append(str(u))
+    out.append("")
+    out.append("sleep")
+    for t, kind, body in reversed(data.get("sleep_events") or []):
+        out.append("{} {} {}".format(t, kind, body))
+    out.append("")
+    out.append("log")
+    out.extend(data.get("log") or [])
+    out.append("")
+    out.append("errors")
+    out.extend(data.get("errors") or [])
+    return "\n".join(str(x) for x in out)
 
-    seeds = " ∙ ".join(str(x) for x in (st.get("seeds") or []))
 
-    html = """<!doctype html><html><head><meta charset="utf-8">
-<title>{name} ∙ diary</title><meta http-equiv="refresh" content="{refresh}">
-<style>
-body{{background:#14141a;color:#cfcfe6;font-family:ui-monospace,Consolas,monospace;margin:0;padding:18px;font-size:13px}}
-h1{{font-size:17px;margin:0 0 4px}} h2{{font-size:12px;color:#8a8ab0;text-transform:uppercase;letter-spacing:.12em;margin:0 0 8px}}
-.wrap{{max-width:1280px;margin:0 auto}}
-.top{{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px}}
-.badge{{border:1px solid #333;border-radius:10px;padding:2px 9px;font-size:11px}}
-.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:12px}}
-.card{{background:#1b1b24;border:1px solid #2a2a38;border-radius:10px;padding:12px 14px;min-height:70px}}
-.k{{color:#9a9ac4}} .v{{color:#e6e6f5;float:right}} .dim{{color:#66667f}}
-.row{{display:flex;align-items:center;gap:8px;margin:3px 0}}
-.row .k{{flex:0 0 40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
-.bar{{flex:1;height:7px;background:#262633;border-radius:4px;overflow:hidden}}
-.fill{{height:100%}} .v2{{flex:0 0 3.2em;text-align:right}}
-.big{{font-size:26px;color:#e6e6f5}} .gauge{{margin:7px 0}}
-.gauge .row .v{{float:none}}
-.sym{{margin:3px 0}} .code{{color:#c8a97e}}
-.fact{{margin:3px 0;color:#b9b9d8;overflow-wrap:anywhere}}
-.ev{{margin:2px 0}} .ev .t{{color:#66667f}} .ev .kdrift{{color:#8a7ec8}} .ev .kwake,.ev .kpruned{{color:#7ec8a9}} .ev .kerr{{color:#c86a6a}}
-pre{{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;color:#a8a8cc;font-size:12px;max-height:340px;overflow-y:auto}}
-.gauge .bar{{width:100%}}
-</style></head><body><div class="wrap">
-<div class="top"><h1>📓 {name}</h1>
-{status}{svc}{loop_badge}
-<span class="badge">face ∙ {face}</span><span class="badge">seeds ∙ {seeds}</span>
-<span class="badge dim">{time}</span></div>
-<div class="grid">
-<div class="card"><h2>vitals</h2>
-<div class="gauge"><div class="row"><span class="k">energy</span>{bar_e}<span class="v2">{energy}</span></div></div>
-<div class="gauge"><div class="row"><span class="k">sleepy</span>{bar_s}<span class="v2">{sleepy}</span></div></div>
-<div class="gauge"><div class="row"><span class="k">heat</span>{bar_h}<span class="v2">{heat}</span></div></div>
-<div class="row"><span class="k">bond</span><span class="v">{bond}</span></div>
-<div class="row"><span class="k">beats</span><span class="v">{beats}</span></div>
-<div class="row"><span class="k">dose</span><span class="v">{dose}</span></div>
-<div class="row"><span class="k">model</span><span class="v" style="font-size:11px">{model}</span></div>
-</div>
-<div class="card"><h2>mind ∙ veil</h2>
-<div class="row"><span class="k">mints</span><span class="v">{mint}</span></div>
-<div class="row"><span class="k">beats counted</span><span class="v">{count}</span></div>
-<div class="row"><span class="k">grams</span><span class="v">{ng}</span></div>
-<div class="row"><span class="k">gram contexts</span><span class="v">{gctx}</span></div>
-<div class="row"><span class="k">live marrow stars</span><span class="v">{stars}</span></div>
-<h2 style="margin-top:10px">active symbols</h2>{sym_html}
-</div>
-<div class="card"><h2>top grams</h2>{grams_html}</div>
-<div class="card"><h2>fascinations</h2>{fas_html}<h2 style="margin-top:12px">symbol fixations</h2>{fasym_html}</div>
-<div class="card"><h2>memory ∙ kept facts</h2><div class="dim">window: {window} lines</div>{facts_html}</div>
-<div class="card"><h2>sleep diary</h2>{sleep_html}</div>
-<div class="card"><h2>what he's reading</h2>{web_html}</div>
-<div class="card"><h2>opened pages ∙ headless</h2>{opened_html}</div>
-<div class="card"><h2>mind depth ∙ chain tracer</h2>{trace_html}</div>
-<div class="card"><h2>tool calls ∙ last actions</h2>{tools_html}</div>
-<div class="card"><h2>marrow sidecars</h2>{marrow_html}
-<div class="row" style="margin-top:8px"><span class="k">dream engine</span><span class="v">{dream_on}</span></div>
-<div class="row"><span class="k">dream cycles</span><span class="v">{dcycles}</span></div>
-<div class="row"><span class="k">baked this session</span><span class="v">{dbaked}</span></div></div>
-<div class="card" style="grid-column:1/-1"><h2>the stream ∙ last lines</h2><pre>{log}</pre></div>
-<div class="card" style="grid-column:1/-1"><h2>errors</h2><pre style="max-height:120px">{err}</pre></div>
-</div></div></body></html>"""
-
-    dream_on = "?"
-    dcycles = dbaked = "?"
-    if engine:
-        dream_on = "on" if engine.get("enabled") else "off"
-        last_cycle = engine.get("last_cycle") or {}
-        dcycles = last_cycle.get("cycle", "?")
-        dbaked = last_cycle.get("baked", "?")
-
-    return html.format(
-        name=esc(name), refresh=REFRESH_SECS, status="".join(status), svc=svc_html,
-        loop_badge=loop_badge, face=esc(face), seeds=esc(seeds),
-        time=time.strftime("%Y-%m-%d %H:%M:%S"),
-        bar_e=bar(energy, 1), energy=energy, bar_s=bar(sleepy, 1), sleepy=sleepy,
-        bar_h=bar(heat, 1), heat=heat, bond=bond, beats=beats,
-        dose=data.get("dose") or "?", model=esc(data.get("model") or "?"),
-        mint=veil.get("mint"), count=veil.get("count"),
-        ng=veil.get("grams"), gctx=veil.get("gram_ctx"),
-        stars=data.get("stars") if data.get("stars") is not None else "?",
-        sym_html=sym_html, grams_html=grams_html, fas_html=fas_html,
-        fasym_html=fasym_html, window=data.get("memory_window", 0),
-        facts_html=facts_html, sleep_html=sleep_html or '<div class="dim">∅</div>',
-        web_html=web_html or '<div class="dim">∅</div>',
-        opened_html=opened_html,
-        trace_html=trace_html,
-        tools_html=tools_html,
-        marrow_html=marrow_html or '<div class="dim">∅</div>',
-        dream_on=dream_on, dcycles=dcycles, dbaked=dbaked,
-        log=log_html, err=err_html)
+def render():
+    return ('<!doctype html><html><head><meta charset="utf-8"><title>diary</title></head>'
+            '<body><pre id="p"></pre><script>'
+            'const p = document.getElementById("p");'
+            'async function tick() {'
+            'const y = window.scrollY;'
+            'const bottom = window.innerHeight + y >= document.documentElement.scrollHeight - 4;'
+            'try {'
+            'const r = await fetch("/text");'
+            'p.textContent = await r.text();'
+            'window.scrollTo(0, bottom ? document.documentElement.scrollHeight : y);'
+            '} catch (e) {}'
+            '}'
+            'tick();'
+            'setInterval(tick, 10000);'
+            '</script></body></html>')
 
 
 class Diary(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/", "/index.html"):
-            body = render(collect()).encode("utf-8")
+            body = render().encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/text":
+            body = render_text(collect()).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -684,20 +599,22 @@ def main():
         print("name      ", st.get("name"), "· face", data.get("face") or st.get("face"))
         print("energy    ", st.get("energy", "?"), "· sleepy", st.get("sleepy"),
               "· heat", st.get("heat"), "· bond", st.get("bond"), "· beats", st.get("beats"))
+        print("intox     ", (data.get("mix") or {}).get("name", "sober"), "×", (data.get("mix") or {}).get("strength", 1.0),
+              "·", st.get("intox", 0.0), "s left")
         print("status    ", "sleeping" if st.get("sleeping") else
               ("busy" if st.get("busy") else "idle"),
               "· seeds", " ∙ ".join(str(x) for x in (st.get("seeds") or [])))
         print("veil      ", "mints", data["veil"]["mint"], "· grams", data["veil"]["grams"],
               "· ctx", data["veil"]["gram_ctx"], "· symbols", len(data["veil"]["symbols"]))
         print("loops     ", "escaped" if not data["loops_present"] else "present: " + ", ".join(data["loops_present"]))
-        print("facts     ", len(data["memory_facts"]), "· stars", data.get("stars"))
+        print("facts     ", len(data["memory_facts"]), "· core", len(data.get("memory_core") or []), "· stars", data.get("stars"))
         for entry in reversed((data.get("toollog") or [])[-4:]):
             when = time.strftime("%H:%M:%S", time.localtime(entry.get("t") or 0))
             print("  tool    {}  {}".format(when, " | ".join(str(x)[:110] for x in (entry.get("log") or [])[:2])))
         print("top grams ", ", ".join("{}×{}".format(v, g) for g, v in (data.get("grams") or [])[:6]))
         tr = data.get("trace") or {}
         if tr:
-            print("chain      hops {} ∙ net {:.2f} ∙ straightness {:.3f} ∙ curvature {:.4g} ∙ loop {:.2f} ∙ reward {:.3f} ({})".format(
+            print("chain      hops {} ∙ net {:.2f} ∙ straightness {:.3f} ∙ curvature {:.4g} ∙ loop {:.2f} ∙ reward {:.3f} ∙ {}".format(
                 tr.get("hops", "?"), float(tr.get("net") or 0.0),
                 float(tr.get("straightness") or 0.0), float(tr.get("curvature") or 0.0),
                 float(tr.get("loop_ratio") or 0.0), float(tr.get("reward") or 0.0),
