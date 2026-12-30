@@ -88,9 +88,12 @@ class CtrlLink:
                             raise OSError("ctrl closed")
                         self.buf += chunk
                     return None
-                except (OSError, ValueError):
+                except Exception as err:
+                    sys.stderr.write("diary ctrl link: " + repr(err)[:200] + "\n")
+                    sys.stderr.flush()
                     try:
-                        self.sock.close()
+                        if self.sock is not None:
+                            self.sock.close()
                     except OSError:
                         pass
                     self.sock = None
@@ -230,7 +233,7 @@ def collect():
             "vessel(8477)": port_open(8477),
             "veil(8474)": port_open(8474),
             "glass(8476)": port_open(8476),
-            "ctrl(8479)": port_open(CTRL_PORT),
+            "ctrl(8479)": bool(state),
         },
         "stars": stars_count(),
         "dream": dream_report(),
