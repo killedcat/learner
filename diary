@@ -340,6 +340,16 @@ def collect():
     mix = read_json(os.path.join(ROT_DIR, ".intox"))
     if not isinstance(mix, dict) or float(mix.get("until") or 0) <= time.time():
         mix = {}
+    index = read_json(os.path.join(ROT_DIR, ".index"))
+    idx_lines = []
+    if isinstance(index, dict):
+        ranked = sorted(index.items(), key=lambda kv: -float((kv[1] or {}).get("strength") or 0))
+        for coat, entry in ranked[:12]:
+            if not isinstance(entry, dict):
+                continue
+            idx_lines.append("{} {} {} {}".format(coat, len(entry.get("facts") or []),
+                                                  len(entry.get("episodes") or []),
+                                                  entry.get("strength")))
     toollog = read_json(os.path.join(ROT_DIR, ".toollog"))
     if not isinstance(toollog, list):
         toollog = []
@@ -411,6 +421,7 @@ def collect():
         "fas_meta": fas_meta,
         "trace": trace,
         "mix": mix,
+        "index": idx_lines,
         "toollog": toollog[-12:],
         "webseen": (webseen.get("urls") or [])[-10:],
         "opened": opened[-12:],
@@ -509,6 +520,9 @@ def render_text(data):
               "curvature", "loop_ratio", "distinct", "reward", "scorer"):
         if trace.get(k) is not None:
             out.append("{} {}".format(k, trace[k]))
+    out.append("")
+    out.append("index")
+    out.extend(data.get("index") or [])
     out.append("")
     out.append("tools")
     for entry in reversed(data.get("toollog") or []):

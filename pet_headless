@@ -19,7 +19,7 @@ VESSEL_URL = os.environ.get("MEMBRANE_VESSEL", "http://127.0.0.1:8477").rstrip("
 SLEEP_INTERVAL = float(os.environ.get("MEMBRANE_SLEEP", "2700"))
 SOLILOQUY_INTERVAL = float(os.environ.get("MEMBRANE_SOLILOQUY", "3600"))
 CONTEXT_SIZE = int(os.environ.get("MEMBRANE_CTX", "8192"))
-CORE_LIMIT = 40
+CORE_LIMIT = 4096
 ENERGY_FLOOR = max(0.0, min(1.0, float(os.environ.get("MEMBRANE_ENERGY_FLOOR", "0.7"))))
 DREAM_DEADLINE = float(os.environ.get("MEMBRANE_DREAM_DEADLINE", "1800"))
 TEMPLATE_PATH = os.environ.get("MEMBRANE_TEMPLATE") or (
@@ -627,6 +627,17 @@ class HeadlessPet:
                     line = memory_lines[i - 1].strip()[:300]
                     if line and line not in core and len(core) < CORE_LIMIT:
                         core.append(line)
+                        try:
+                            bind_body = json.dumps({"fact": line,
+                                                    "context": "\n".join(memory_lines)[-4000:],
+                                                    "kind": "fact"}).encode("utf-8")
+                            bind_req = urllib.request.Request(MEMBRANE_URL + "/bind",
+                                                              data=bind_body,
+                                                              headers={"Content-Type": "application/json"})
+                            with urllib.request.urlopen(bind_req, timeout=60) as br:
+                                br.read()
+                        except Exception:
+                            pass
             memory_data["core"] = core[-CORE_LIMIT:]
             with open(os.path.join(REPO_DIR, "rot", ".memory"), "w", encoding="utf-8") as f:
                 json.dump(memory_data, f, ensure_ascii=False)

@@ -1,5 +1,5 @@
 
-import importlib.util, base64, hashlib, json, os, re, random, subprocess, sys, threading, time, traceback, urllib.parse, urllib.request
+import importlib.util, base64, hashlib, json, os, re, random, struct, subprocess, sys, threading, time, traceback, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 try:
@@ -22,9 +22,9 @@ VEIL_STATE_PATH = os.path.join(REPO_DIR, "rot", ".veil")
 MEMORY_PATH = os.path.join(REPO_DIR, "rot", ".memory")
 MEMORY_LOCK = threading.RLock()
 WINDOW_SIZE = 12
-MEMORY_MAX_CHARS = 6000
+MEMORY_MAX_CHARS = 10000
 FACTS_LIMIT = 12
-CORE_LIMIT = 40
+CORE_LIMIT = 4096
 MAX_TOKENS = int(os.environ.get("MEMBRANE_MAX_TOKENS", "4000"))
 CONTEXT_BUDGET = max(2000, (int(os.environ.get("MEMBRANE_CTX", "4096")) - MAX_TOKENS - 256) * 3)
 EYES_ENABLED = os.environ.get("MEMBRANE_EYES", "0") != "0"
@@ -252,7 +252,7 @@ def remember_window(text):
         memory_data["window"] = memory_data["window"][-WINDOW_SIZE:]
         save_memory(memory_data)
 
-def remember_fact(fact):
+def remember_fact(fact, context=""):
     fact = str(fact).strip()
     if not fact or is_degenerate(fact) or re.search(r"∙[⌁⊙⊃⊂∿⁂⋯∅✓⌛⌇]{5}", fact):
         return
@@ -263,14 +263,253 @@ def remember_fact(fact):
             core.append(fact[:300])
         memory_data["core"] = core[-CORE_LIMIT:]
         save_memory(memory_data)
+    bind_fact(fact[:300], context)
 
-def memory_block():
+
+INDEX_PATH = os.path.join(REPO_DIR, "rot", ".index")
+INDEX_LOCK = threading.Lock()
+_index_cache = None
+_stars_cache = {"t": 0.0, "graph": None, "adjs": None, "by_anchor": None}
+
+
+def load_index():
+    global _index_cache
+    try:
+        with open(INDEX_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            _index_cache = data
+            return data
+    except (OSError, ValueError):
+        pass
+    _index_cache = {}
+    return _index_cache
+
+
+def save_index():
+    with INDEX_LOCK:
+        try:
+            with open(INDEX_PATH, "w", encoding="utf-8") as f:
+                json.dump(_index_cache or {}, f, ensure_ascii=False)
+        except OSError:
+            pass
+
+
+def living_star_ids(limit=256):
+    """most recent living minted token ids from the active marrow ledger"""
+    path = str(MODEL_PATH) + ".marrow"
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        if data[:4] != b"MRW1":
+            return []
+        pos = [4]
+        def u32():
+            pos[0] += 4
+            return struct.unpack_from("<I", data, pos[0] - 4)[0]
+        def i64():
+            pos[0] += 8
+            return struct.unpack_from("<q", data, pos[0] - 8)[0]
+        n_base = u32()
+        embd = i64()
+        count = u32()
+        birth_rows = u32()
+        n_ret = u32()
+        u32()
+        u32()
+        for _ in range(count):
+            ln = u32()
+            pos[0] += ln
+        pos[0] += (count + birth_rows) * embd * 4
+        retired = set(u32() for _ in range(n_ret))
+        return [n_base + k for k in range(count)
+                if n_base + k not in retired][-limit:]
+    except (OSError, struct.error, ValueError):
+        return []
+
+
+def stars_graph():
+    """all minted twins, their anchors and similarity edges, in bounded batches"""
+    if _stars_cache["graph"] is not None and time.time() - _stars_cache["t"] < 300:
+        return _stars_cache["graph"], _stars_cache["adjs"], _stars_cache["by_anchor"]
+    graph = {"nodes": {}, "edges": []}
+    adjs = {}
+    by_anchor = {}
+    id_to_coat = {}
+    all_ok = True
+    try:
+        ids = living_star_ids(10000)
+        for off in range(0, len(ids), 256):
+            batch = ids[off:off + 256]
+            body = json.dumps({"min_sim": 0.2, "k": 6, "ids": batch}).encode("utf-8")
+            req = urllib.request.Request(STEP_URL.rstrip("/") + "/stars", data=body,
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=90) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            for node in data.get("stars") or []:
+                coat = str(node.get("coat") or "").strip()
+                if not coat:
+                    continue
+                anchor = str(node.get("born_from") or "").strip()
+                graph["nodes"][coat] = {"id": node.get("id"), "born_from": anchor}
+                id_to_coat[node.get("id")] = coat
+                if anchor:
+                    by_anchor.setdefault(anchor.lower(), []).append(coat)
+            for e in data.get("lines") or []:
+                ca = id_to_coat.get(e.get("a"))
+                cb = id_to_coat.get(e.get("b"))
+                sim = float(e.get("sim") or 0.0)
+                if ca and cb:
+                    graph["edges"].append((ca, cb, sim))
+                    adjs.setdefault(ca, []).append((cb, sim))
+                    adjs.setdefault(cb, []).append((ca, sim))
+    except Exception as err:
+        all_ok = False
+        sys.stderr.write("stars graph ✗ " + repr(err)[:150] + "\n")
+        sys.stderr.flush()
+    if all_ok and graph["nodes"]:
+        _stars_cache.update({"t": time.time(), "graph": graph,
+                             "adjs": adjs, "by_anchor": by_anchor})
+    return graph, adjs, by_anchor
+
+
+def words_of(text):
+    return set(re.findall(r"[a-z0-9]+", str(text).lower()))
+
+
+def cue_coats(context, graph):
+    """literal coats appearing in the current context, longest first"""
+    text = str(context or "")
+    hits = [c for c in graph["nodes"] if len(c) >= 5 and c in text]
+    hits.sort(key=len, reverse=True)
+    return hits[:12]
+
+
+def bind_fact(fact, context="", kind="fact"):
+    """hippocampal encoding: bind a memory to the cues present at its birth"""
+    fact = str(fact or "").strip()[:300]
+    if not fact:
+        return 0
+    graph, _, by_anchor = stars_graph()
+    index = load_index()
+    cues = cue_coats(context, graph)
+    if not cues:
+        fw = words_of(fact)
+        anchors = [w for w in by_anchor if w in fw]
+        cues = [c for a in anchors for c in by_anchor[a]][:8]
+    now = time.time()
+    with INDEX_LOCK:
+        for coat in cues:
+            entry = index.setdefault(coat, {"facts": [], "episodes": [],
+                                            "strength": 1.0, "last": now})
+            if kind == "episode":
+                eps = entry.setdefault("episodes", [])
+                if not any(e.get("text") == fact for e in eps):
+                    eps.append({"t": now, "text": fact})
+                    del eps[:-8]
+            else:
+                fs = entry.setdefault("facts", [])
+                if fact not in fs:
+                    fs.append(fact)
+                    del fs[:-20]
+            entry["strength"] = 1.0
+            entry["last"] = now
+        _index_cache = index
+    if cues:
+        save_index()
+    return len(cues)
+
+
+def recall(context, budget=1400):
+    """pattern completion: cues + anchor completion + one-hop spreading
+    activation -> working memory, with recency/strength/relevance scoring
+    and reconsolidation"""
+    graph, adjs, by_anchor = stars_graph()
+    index = load_index()
+    if not index:
+        return []
+    ctx = str(context or "")
+    cw = words_of(ctx)
+    activation = {}
+    for coat in cue_coats(ctx, graph):
+        activation[coat] = max(activation.get(coat, 0.0), 1.0)
+    for word in cw:
+        for coat in by_anchor.get(word, []):
+            activation[coat] = max(activation.get(coat, 0.0), 0.7)
+    seeds = list(activation)
+    for coat in seeds:
+        for nb, sim in adjs.get(coat, [])[:4]:
+            a = activation.get(coat, 0.0) * 0.5 * sim
+            activation[nb] = max(activation.get(nb, 0.0), a)
+    now = time.time()
+    cands = []
+    fired = set()
+    for coat, act in activation.items():
+        entry = index.get(coat)
+        if not isinstance(entry, dict):
+            continue
+        strength = max(0.05, float(entry.get("strength") or 0.5))
+        last = float(entry.get("last") or now)
+        recency = math.exp(-(now - last) / 86400.0)
+        for fact in entry.get("facts") or []:
+            rel = len(cw & words_of(fact)) / max(1, len(cw))
+            score = act * strength * (0.3 + 0.7 * recency) * (0.3 + rel)
+            cands.append((score, "fact", str(fact), coat))
+        for ep in entry.get("episodes") or []:
+            txt = str(ep.get("text") or "")
+            rel = len(cw & words_of(txt)) / max(1, len(cw))
+            age = math.exp(-(now - float(ep.get("t") or now)) / 43200.0)
+            score = act * strength * age * (0.3 + rel) * 0.8
+            cands.append((score, "episode", txt, coat))
+    cands.sort(key=lambda x: -x[0])
+    chosen, used, chars = [], set(), 0
+    n_facts = n_eps = 0
+    for score, kind, text, coat in cands:
+        if text in used or score < 0.05:
+            continue
+        if kind == "fact" and n_facts >= 4:
+            continue
+        if kind == "episode" and n_eps >= 2:
+            continue
+        if chars + len(text) > budget:
+            continue
+        used.add(text)
+        chosen.append("⌇ " + text)
+        chars += len(text)
+        fired.add(coat)
+        if kind == "fact":
+            n_facts += 1
+        else:
+            n_eps += 1
+        if len(chosen) >= 6:
+            break
+    with INDEX_LOCK:
+        for coat, entry in index.items():
+            if not isinstance(entry, dict):
+                continue
+            s = float(entry.get("strength") or 0.5)
+            entry["strength"] = min(2.0, s * (1.15 if coat in fired else 0.995))
+            if coat in fired:
+                entry["last"] = now
+        _index_cache = index
+    if chosen or fired:
+        save_index()
+    return chosen
+
+
+def memory_block(context=""):
     memory_data = load_memory()
-    lines = ["⌇ your name is " + CREATURE_NAME]
-    lines += ["⌇ " + str(x) for x in (memory_data.get("core") or [])]
-    lines += ["⌇ " + str(x) for x in (memory_data.get("facts") or [])]
-    lines += ["⌇ " + str(x) for x in (memory_data.get("window") or [])]
-    return "memory:\n" + "\n".join(lines)[-MEMORY_MAX_CHARS:] + "\n\n"
+    head = ["⌇ your name is " + CREATURE_NAME]
+    head += ["⌇ " + str(x) for x in (memory_data.get("core") or [])]
+    rest = ["⌇ " + str(x) for x in (memory_data.get("facts") or [])]
+    rest += ["⌇ " + str(x) for x in (memory_data.get("window") or [])]
+    block = ("memory:\n" + "\n".join(head)[-8000:]
+             + "\n" + "\n".join(rest)[-2000:] + "\n\n")
+    recalled = recall(context)
+    if recalled:
+        block += "recalled:\n" + "\n".join(recalled) + "\n\n"
+    return block
+
 
 def text_fingerprint(text):
     words = re.findall(r"[a-z0-9]+", str(text).lower())
@@ -1277,7 +1516,7 @@ def run_tool(act, veil_state, ids, shots=None, novel_sink=None):
                 shots.append(path)
             return "result: ⌁ " + (os.path.basename(path) if path else "✗")
         if verb == "remember":
-            remember_fact(arg)
+            remember_fact(arg, prompt)
             return "result: ⌇ " + arg[:120]
         if verb == "mint":
             words = arg.split()
@@ -1379,6 +1618,17 @@ class VeilHandler(BaseHTTPRequestHandler):
         self.respond(404, "text/plain; charset=utf-8", "✗ ∙ ∅".encode("utf-8"))
 
     def do_POST(self):
+        if self.path == "/bind":
+            try:
+                content_length = int(self.headers.get("Content-Length", "0"))
+                request_data = json.loads(self.rfile.read(content_length).decode("utf-8"))
+                n = bind_fact(request_data.get("fact") or "",
+                              request_data.get("context") or "",
+                              request_data.get("kind") or "fact")
+                self.send_json({"bound": n})
+            except Exception as err:
+                self.send_json({"bound": 0, "err": repr(err)[:120]})
+            return
         if self.path == "/decode":
             try:
                 content_length = int(self.headers.get("Content-Length", "0"))
@@ -1482,7 +1732,7 @@ class VeilHandler(BaseHTTPRequestHandler):
                              "reply to it in plain english, or with a tool line, "
                              "about what it says or asks. two to five sentences.\n\n")
                 frame = "you are " + CREATURE_NAME + ". " + frame
-                context = (frame + ("" if is_record_mode else memory_block() + persona_block(intox)) + decoded_lines)[-CONTEXT_BUDGET:]
+                context = (frame + ("" if is_record_mode else memory_block(prompt + "\n" + decoded_lines) + persona_block(intox)) + decoded_lines)[-CONTEXT_BUDGET:]
                 facts_before = len(load_memory()["facts"])
                 reply_text, reply, activity_log = "", "", []
                 loop = False
@@ -1595,7 +1845,7 @@ class VeilHandler(BaseHTTPRequestHandler):
                         remember_window("me: " + reply.strip()[:260])
                     remember_request = extract_remember_request(prompt)
                     if remember_request and len(load_memory()["facts"]) == facts_before:
-                        remember_fact(remember_request)
+                        remember_fact(remember_request, prompt)
                 if activity_log:
                     record_log(activity_log)
                 ids = encode_text(reply)
@@ -1666,7 +1916,7 @@ class VeilHandler(BaseHTTPRequestHandler):
                              "reply to it in plain english, or with a tool line, "
                              "about what it says or asks. two to five sentences.\n\n")
                 frame = "you are " + CREATURE_NAME + ". " + frame
-                context = (frame + ("" if is_record_mode else memory_block() + persona_block(intox)) + decoded_lines)[-CONTEXT_BUDGET:]
+                context = (frame + ("" if is_record_mode else memory_block(prompt + "\n" + decoded_lines) + persona_block(intox)) + decoded_lines)[-CONTEXT_BUDGET:]
                 facts_before = len(load_memory()["facts"])
                 reply, activity_log = "", []
                 loop = False
@@ -1809,7 +2059,7 @@ class VeilHandler(BaseHTTPRequestHandler):
                         remember_window("me: " + reply.strip()[:260])
                     remember_request = extract_remember_request(prompt)
                     if remember_request and len(load_memory()["facts"]) == facts_before:
-                        remember_fact(remember_request)
+                        remember_fact(remember_request, prompt)
                 if activity_log:
                     record_log(activity_log)
                 ids = encode_text(reply)
